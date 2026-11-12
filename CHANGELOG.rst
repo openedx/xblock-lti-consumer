@@ -19,7 +19,7 @@ Unreleased
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
 
-11.5.0 - 2026-11-11
+11.5.0 - 2026-11-12
 --------------------
 * Add structured logging across the LTI 1.3 launch and LTI Advantage AGS flows, so
   a failed tool integration can be diagnosed from the logs alone:
