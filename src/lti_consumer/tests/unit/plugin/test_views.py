@@ -350,6 +350,37 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         self.assertIn("state", content)
         self.assertIn("hello-world", content)
 
+    @patch('lti_consumer.plugin.views.log')
+    def test_preflight_log_escapes_tool_supplied_values(self, mock_log):
+        """
+        Test a tool-supplied preflight field cannot forge a log line.
+
+        `state` and the rest of the preflight response are POST fields the tool controls, and
+        they were interpolated raw. A newline in one of them produces what looks like a second,
+        independent log entry -- the same forging the AGS payload keys were fixed for.
+        """
+        params = {
+            "nonce": "nonce-value",
+            "state": "real\nWARNING forged log line",
+            "redirect_uri": "https://tool.example",
+            "client_id": self.config.lti_1p3_client_id,
+            "login_hint": self.launch_data.user_id,
+            "lti_message_hint": self.launch_data_key,
+        }
+        response = self.client.get(self.url, params)
+        self.assertEqual(response.status_code, 200)
+
+        preflight_log = next(
+            call for call in mock_log.info.call_args_list
+            if 'preflight response' in call.args[0]
+        )
+        logged = [arg for arg in preflight_log.args[1:] if isinstance(arg, str)]
+
+        self.assertIn('real\\nWARNING forged log line', logged)
+        # Nothing reaching the log may carry a real newline.
+        for value in logged:
+            self.assertNotIn('\n', value)
+
     def test_launch_callback_endpoint_fails(self):
         """
         Test that the LTI 1.3 callback endpoint correctly display an error message.

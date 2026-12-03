@@ -4,7 +4,11 @@ Django REST Framework extensions for LTI 1.3 & LTI Advantage implementation.
 Implements a custom authorization classes to be used by any of the
 LTI Advantage extensions.
 """
+import logging
+
 from rest_framework import permissions
+
+log = logging.getLogger(__name__)
 
 
 class LTIBasePermissions(permissions.BasePermission):
@@ -26,6 +30,16 @@ class LTIBasePermissions(permissions.BasePermission):
         if scopes:
             return request.lti_consumer.check_token(auth_token, scopes)
 
+        # No scope list for this action means nothing the token carries can satisfy it, so the
+        # request is refused without `check_token` ever running -- and therefore without the
+        # scope comparison that explains every other 403. Log it, or the denial is invisible:
+        # the caller sees a bare 403 and the logs show only the status code.
+        log.warning(
+            'LTI 1.3 permission denied before the scope check: no scopes are defined for '
+            'action=%s in %s, so the token was never compared against anything.',
+            getattr(view, 'action', None),
+            type(self).__name__,
+        )
         return False
 
     def get_permission_scopes(self, request, view):
