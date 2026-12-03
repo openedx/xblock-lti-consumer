@@ -19,8 +19,6 @@ Unreleased
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
 
-11.5.0 - 2026-11-12
---------------------
 * Add structured logging across the LTI 1.3 launch and LTI Advantage AGS flows, so
   a failed tool integration can be diagnosed from the logs alone:
 
@@ -40,6 +38,11 @@ Unreleased
   and the AGS ``userId`` and ``comment`` fields are logged as a length only. Values
   are truncated and newline-escaped so a tool-supplied payload cannot bloat or forge
   log lines.
+* Escape and bound every tool-supplied value that reaches a log line on the launch path
+  and on the AGS endpoints, including the URL-derived ``lti_config_id`` and line item id
+  logged before authentication runs.
+* Log a permission denial that happens before the token scope check, which previously left
+  no trace at all beyond the status code.
 
 11.4.4 - 2026-10-26
 --------------------

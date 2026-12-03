@@ -12,6 +12,7 @@ from django.utils import timezone
 from rest_framework.test import APITransactionTestCase
 
 from lti_consumer.lti_xblock import LtiConsumerXBlock
+from lti_consumer.lti_1p3.extensions.rest_framework.permissions import LtiAgsPermissions
 from lti_consumer.plugin.views import _ags_field_value, _ags_payload_keys, _summarize_ags_error
 from lti_consumer.models import LtiAgsLineItem, LtiAgsScore, LtiConfiguration
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_xblock
@@ -273,6 +274,59 @@ class LtiAgsViewSetTokenTests(LtiAgsLineItemViewSetTestCase):
         self.assertFalse(scope_warning.args[-1])
         required_scopes = scope_warning.args[-2]
         self.assertIn('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem', required_scopes)
+
+    @patch('lti_consumer.plugin.views.log')
+    def test_pre_auth_log_escapes_the_url_line_item_id(self, views_log):
+        """
+        Test the line item id taken from the URL cannot forge a log line.
+
+        `initial()` logs it before authentication and before throttling, and DRF's default
+        `[^/.]+` lookup matches a decoded newline, so an unauthenticated caller could write a
+        second log line of their choosing by requesting `/lti-ags/1%0AFORGED`.
+        """
+        base = reverse(
+            'lti_consumer:lti-ags-view-list',
+            kwargs={"lti_config_id": self.lti_config.id},
+        )
+
+        response = self.client.get(f'{base}/1%0AFORGED')
+
+        # Routed to the view and logged before authentication rejected it.
+        self.assertIn(response.status_code, (401, 403))
+
+        received = next(
+            call for call in views_log.info.call_args_list
+            if 'LTI AGS request received' in call.args[0]
+        )
+        for value in (arg for arg in received.args[1:] if isinstance(arg, str)):
+            self.assertNotIn('\n', value)
+
+    def test_denial_before_the_scope_check_is_logged(self):
+        """
+        Test a denial that never reaches the token scope check still leaves a trace.
+
+        `get_permission_scopes` returns [] for an action it does not know, and
+        `has_permission` then refuses without calling `check_token` -- so the scope comparison
+        that explains every other 403 never runs. DRF names the DELETE action `destroy`, while
+        the scope table lists `delete`, so this is reachable today and produces exactly the
+        unexplained 403 this logging exists to remove.
+        """
+        request = Mock()
+        request.headers = {'Authorization': 'Bearer token'}
+        view = Mock()
+        view.action = 'destroy'
+
+        with patch('lti_consumer.lti_1p3.extensions.rest_framework.permissions.log') as perms_log:
+            permission = LtiAgsPermissions()
+            self.assertEqual(permission.get_permission_scopes(request, view), [])
+
+            allowed = permission.has_permission(request, view)
+
+        self.assertFalse(allowed)
+        request.lti_consumer.check_token.assert_not_called()
+        warning = perms_log.warning.call_args
+        self.assertIn('no scopes are defined', warning.args[0])
+        self.assertIn('destroy', warning.args)
 
     @patch('lti_consumer.plugin.views.log')
     def test_unparseable_body_is_rejected_by_authentication_first(self, views_log):

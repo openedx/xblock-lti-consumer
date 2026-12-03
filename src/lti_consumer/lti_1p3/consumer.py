@@ -494,11 +494,14 @@ class LtiConsumer1p3:
             lti_launch_message.get('https://purl.imsglobal.org/spec/lti/claim/deployment_id'),
             len(lti_launch_message),
         )
-        log.debug(
-            'LTI 1.3 launch request claims for target_link_uri=%s: %s.',
-            lti_launch_message.get('https://purl.imsglobal.org/spec/lti/claim/target_link_uri'),
-            redact_pii_claims(lti_launch_message),
-        )
+        # `redact_pii_claims` copies the message and sorts the custom parameter names,
+        # so without this it runs on every launch even when DEBUG is off.
+        if log.isEnabledFor(logging.DEBUG):
+            log.debug(
+                'LTI 1.3 launch request claims for target_link_uri=%s: %s.',
+                lti_launch_message.get('https://purl.imsglobal.org/spec/lti/claim/target_link_uri'),
+                redact_pii_claims(lti_launch_message),
+            )
 
         return {
             "state": preflight_response.get("state"),
@@ -830,11 +833,14 @@ class LtiAdvantageConsumer(LtiConsumer1p3):
                 lti_launch_message.get('https://purl.imsglobal.org/spec/lti/claim/deployment_id'),
                 len(lti_launch_message),
             )
-            log.debug(
-                'LTI 1.3 Deep Linking launch request claims for target_link_uri=%s: %s.',
-                target_link_uri,
-                redact_pii_claims(lti_launch_message),
-            )
+            # `redact_pii_claims` copies the message and sorts the custom parameter names,
+            # so without this it runs on every launch even when DEBUG is off.
+            if log.isEnabledFor(logging.DEBUG):
+                log.debug(
+                    'LTI 1.3 Deep Linking launch request claims for target_link_uri=%s: %s.',
+                    target_link_uri,
+                    redact_pii_claims(lti_launch_message),
+                )
 
             # Return new lanch message, used by XBlock to present the launch
             return {

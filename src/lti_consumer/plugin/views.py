@@ -139,6 +139,18 @@ def _parse_positive_int(value, default=None):
 log = logging.getLogger(__name__)
 
 
+def _truncate_for_log(value, max_len=200):
+    """
+    Stringify `value`, escape newlines and carriage returns, then truncate to `max_len`
+    characters.
+
+    Escaping keeps a tool-supplied value from forging additional, fake-looking log lines, and
+    truncating keeps an oversized one from blowing up the line. The order matters: escaping
+    after truncating would let `max_len` newlines expand back out to `2 * max_len` characters.
+    """
+    return str(value).replace('\n', '\\n').replace('\r', '\\r')[:max_len]
+
+
 def has_block_access(user, block, course_key):
     """
     Checks if a user has access to given xblock.
@@ -355,7 +367,7 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
             'message_type=%s user_id=%s user_role=%s context_id=%s context_type=%s has_name=%s '
             'has_email=%s has_preferred_username=%s custom_parameter_names=%s '
             'deep_linking_content_item_id=%s.',
-            lti_message_hint,
+            _truncate_for_log(lti_message_hint),
             config_id,
             launch_data.resource_link_id,
             launch_data.message_type,
@@ -424,14 +436,14 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
             'redirect_uri=%s client_id=%s state=%s nonce=%s response_type=%s response_mode=%s '
             'scope=%s prompt=%s.',
             config_id,
-            preflight_response.get('redirect_uri'),
-            preflight_response.get('client_id'),
-            preflight_response.get('state'),
-            preflight_response.get('nonce'),
-            preflight_response.get('response_type'),
-            preflight_response.get('response_mode'),
-            preflight_response.get('scope'),
-            preflight_response.get('prompt'),
+            _truncate_for_log(preflight_response.get('redirect_uri')),
+            _truncate_for_log(preflight_response.get('client_id')),
+            _truncate_for_log(preflight_response.get('state')),
+            _truncate_for_log(preflight_response.get('nonce')),
+            _truncate_for_log(preflight_response.get('response_type')),
+            _truncate_for_log(preflight_response.get('response_mode')),
+            _truncate_for_log(preflight_response.get('scope')),
+            _truncate_for_log(preflight_response.get('prompt')),
         )
 
         # Set LTI Launch URL.
@@ -832,18 +844,6 @@ def deep_linking_content_endpoint(request, lti_config_id):
 _AGS_REDACTED_LOG_FIELDS = frozenset({'userId', 'comment'})
 
 
-def _truncate_for_log(value, max_len=200):
-    """
-    Stringify `value`, escape newlines and carriage returns, then truncate to `max_len`
-    characters.
-
-    Escaping keeps a tool-supplied value from forging additional, fake-looking log lines, and
-    truncating keeps an oversized one from blowing up the line. The order matters: escaping
-    after truncating would let `max_len` newlines expand back out to `2 * max_len` characters.
-    """
-    return str(value).replace('\n', '\\n').replace('\r', '\\r')[:max_len]
-
-
 def _ags_field_value(payload, field, max_len=200):
     """
     Return a log-safe representation of `field` from an AGS request payload.
@@ -941,8 +941,11 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
         return 401, and the parse error would be raised from inside the logging call itself --
         losing the log line for exactly the malformed request worth having one for.
         """
-        lti_config_id = self.kwargs.get('lti_config_id')
-        line_item_id = self.kwargs.get('pk')
+        # Logged before authentication and throttling, straight off the URL. `lti_config_id`
+        # is `[-\w]+` so it cannot carry a newline, but it is unbounded in length; `pk` uses
+        # DRF's default `[^/.]+` lookup, which does match a decoded newline.
+        lti_config_id = _truncate_for_log(self.kwargs.get('lti_config_id'))
+        line_item_id = _truncate_for_log(self.kwargs.get('pk'))
 
         log.info(
             'LTI AGS request received: action=%s method=%s lti_config_id=%s line_item_id=%s.',
