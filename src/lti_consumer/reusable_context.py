@@ -66,11 +66,11 @@ class CreationContextPolicy:
         self._require_eligible()
         context_type, raw_key = self._context_shape(raw_context)
         if context_type == 'site':
-            self._require_global_staff()
+            self._require_authz_or_global_staff(context_type, '')
             return CreationContext(type='site')
         if context_type == 'organization':
             organization_key = self._normalize_organization_key(raw_key)
-            self._require_global_staff()
+            self._require_authz_or_global_staff(context_type, organization_key)
             self._resolve_organization(organization_key)
             return CreationContext(type='organization', key=organization_key)
 
@@ -108,6 +108,13 @@ class CreationContextPolicy:
         if course_key is not None:
             requested_course_key = self._normalize_course_key(course_key, field='course_key')
 
+        if compat.reusable_configuration_authz_available():
+            return self._authz_visible_configurations(configurations, requested_course_key)
+
+        return self._legacy_visible_configurations(configurations, requested_course_key)
+
+    def _legacy_visible_configurations(self, configurations, requested_course_key):
+        """Return configurations visible through the platform availability rules."""
         if not self._is_global_staff():
             accessible_keys = self._accessible_course_keys()
             if not accessible_keys:
@@ -138,6 +145,9 @@ class CreationContextPolicy:
         """
         if not self._is_eligible():
             return False
+        authz_decision = compat.user_can_manage_reusable_configuration(self._actor, configuration)
+        if authz_decision is not None:
+            return bool(authz_decision or self._is_global_staff())
         if configuration.context_type is None:
             # A converted row may wait for its one immutable first assignment.
             return self._is_global_staff()
@@ -219,6 +229,11 @@ class CreationContextPolicy:
     def _authorize_course_context(self, course_key):
         """Raise forbidden unless the actor may manage this course context."""
         self._require_eligible()
+        authz_decision = compat.user_can_manage_reusable_context(self._actor, 'course', str(course_key))
+        if authz_decision is not None:
+            if authz_decision or self._is_global_staff():
+                return
+            _forbidden(_('Only an authorized LTI manager or course editor may use this course context.'))
         if self._is_global_staff():
             return
         # CCX courses are outside Studio's catalog, so deny them before any role lookup.
@@ -226,6 +241,37 @@ class CreationContextPolicy:
             _forbidden(_('Only Global Staff may use a CCX course context.'))
         if not self._user_is_course_admin(course_key):
             _forbidden(_('Only a course administrator may use this course context.'))
+
+    def _require_authz_or_global_staff(self, context_type, context_key):
+        """Require AuthZ context management, or legacy Global Staff access."""
+        authz_decision = compat.user_can_manage_reusable_context(self._actor, context_type, context_key)
+        if authz_decision is None:
+            self._require_global_staff()
+            return
+        if not (authz_decision or self._is_global_staff()):
+            _forbidden(_('Only an authorized LTI manager may use this Creation Context.'))
+
+    def _authz_visible_configurations(self, configurations, requested_course_key):
+        """Add AuthZ-manageable resources without changing availability visibility."""
+        legacy_visible = self._legacy_visible_configurations(configurations, requested_course_key)
+        manageable_configurations = configurations
+        if requested_course_key is not None:
+            manageable_configurations = manageable_configurations.filter(
+                Q(context_type='site') |
+                Q(context_type='course', context_key=str(requested_course_key)) |
+                Q(context_type='organization', context_key=requested_course_key.org.lower())
+            )
+        allowed_ids = [
+            configuration.pk
+            for configuration in manageable_configurations
+            if self.can_manage(configuration)
+        ]
+        if not allowed_ids:
+            return legacy_visible
+        return configurations.filter(
+            Q(pk__in=allowed_ids) |
+            Q(pk__in=legacy_visible.values('pk'))
+        )
 
     def _resolve_organization(self, organization_key):
         """Raise invalid unless the key names one unambiguous active organization."""

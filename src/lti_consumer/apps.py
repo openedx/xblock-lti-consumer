@@ -31,4 +31,7 @@ class LTIConsumerApp(AppConfig):
 
     def ready(self):
         # pylint: disable=unused-import,import-outside-toplevel
-        from lti_consumer.signals import signals
+        from lti_consumer.signals import signals  # noqa: F401
+        from lti_consumer.authz import register_integration
+
+        register_integration()
