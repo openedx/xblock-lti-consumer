@@ -18,6 +18,15 @@ Unreleased
 * Security: deny the AGS endpoints with HTTP 403 when Assignment and Grades
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
+* Allow deleting an AGS line item with the ``lineitem`` scope. The permission
+  class listed the ``delete`` action, but DRF routes DELETE to ``destroy``, so
+  every delete request was denied with HTTP 403.
+* Security: refuse the AGS line item write actions -- create, update and delete --
+  when the configuration's AGS mode is declarative. In that mode, which is the
+  default, the platform supplies the line item and the tool is only meant to submit
+  grades against it, but the ``lineitem`` scope it needs to read that line item also
+  let it create extra ones and, once DELETE worked, remove the platform's own along
+  with its scores. Reads and grade submission are unaffected.
 
 11.4.4 - 2026-10-26
 --------------------
