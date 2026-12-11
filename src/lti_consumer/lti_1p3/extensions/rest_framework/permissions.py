@@ -49,14 +49,33 @@ class LtiAgsPermissions(LTIBasePermissions):
     Score: Not implemented yet.
     """
 
+    # Actions that create, modify or remove a line item, as opposed to reading one or
+    # submitting a grade against it.
+    LINE_ITEM_WRITE_ACTIONS = frozenset({'create', 'update', 'partial_update', 'destroy'})
+
     def has_permission(self, request, view):
         """
-        Check that AGS is not disabled on the LTI configuration before
-        checking the token scopes.
+        Check the configuration's AGS mode before checking the token scopes.
+
+        Declarative mode means the platform owns the block's line item and the tool submits
+        grades against it -- the field's own help text is "Allow tools to submit grades only".
+        The `lineitem` scope is still needed there to read it and to post scores, so scope
+        alone does not distinguish the two modes, and without this check a tool could create
+        extra line items or modify and delete the platform's own, taking its scores with it.
+        Grade submission and reads are unaffected.
         """
         lti_configuration = request.lti_configuration
-        if lti_configuration.get_lti_advantage_ags_mode() == lti_configuration.LTI_ADVANTAGE_AGS_DISABLED:
+        ags_mode = lti_configuration.get_lti_advantage_ags_mode()
+
+        if ags_mode == lti_configuration.LTI_ADVANTAGE_AGS_DISABLED:
             return False
+
+        if (
+            ags_mode == lti_configuration.LTI_ADVANTAGE_AGS_DECLARATIVE and
+            getattr(view, 'action', None) in self.LINE_ITEM_WRITE_ACTIONS
+        ):
+            return False
+
         return super().has_permission(request, view)
 
     def get_permission_scopes(self, request, view):

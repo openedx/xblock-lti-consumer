@@ -315,6 +315,79 @@ class LtiAgsViewSetLineItemTests(LtiAgsLineItemViewSetTestCase):
         self.assertEqual(response.status_code, 403)
         self.assertEqual(LtiAgsLineItem.objects.all().count(), 0)
 
+    def test_create_lineitem_ags_declarative(self):
+        """
+        Test that LineItem creation returns 403 in declarative mode.
+
+        Declarative mode means the platform supplies the line item and the tool submits grades
+        against it -- the field's help text is "Allow tools to submit grades only". The tool
+        still needs the `lineitem` scope there to read it and to post scores, so the scope on
+        its own cannot distinguish the two modes.
+        """
+        self.xblock.lti_advantage_ags_mode = 'declarative'
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem')
+
+        response = self.client.post(
+            self.lineitem_endpoint,
+            data=json.dumps({
+                'resourceId': 'test',
+                'scoreMaximum': 100,
+                'label': 'test',
+                'tag': 'score',
+                'resourceLinkId': str(self.xblock.scope_ids.usage_id),
+            }),
+            content_type="application/vnd.ims.lis.v2.lineitem+json",
+        )
+
+        self.assertEqual(response.status_code, 403)
+        # Declarative mode creates the platform's own line item from the block, so the count is
+        # not zero here -- what matters is that the tool's line item was not created.
+        self.assertFalse(LtiAgsLineItem.objects.filter(resource_id='test', label='test').exists())
+
+    def test_modify_lineitem_ags_declarative(self):
+        """
+        Test that modifying or deleting the platform's line item is refused in declarative mode.
+
+        The line item in declarative mode is the one the platform created from the block, and
+        deleting it takes its scores with it.
+        """
+        self.xblock.lti_advantage_ags_mode = 'declarative'
+        line_item, lineitem_detail_url = self._create_line_item()
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem')
+
+        update = self.client.put(
+            lineitem_detail_url,
+            data=json.dumps({
+                'resourceId': 'test',
+                'scoreMaximum': 50,
+                'label': 'changed',
+                'tag': 'score',
+                'resourceLinkId': str(self.xblock.scope_ids.usage_id),
+            }),
+            content_type="application/vnd.ims.lis.v2.lineitem+json",
+        )
+        self.assertEqual(update.status_code, 403)
+
+        delete = self.client.delete(lineitem_detail_url)
+        self.assertEqual(delete.status_code, 403)
+
+        line_item.refresh_from_db()
+        self.assertEqual(line_item.label, 'test label')
+
+    def test_read_lineitem_ags_declarative(self):
+        """
+        Test that declarative mode still allows reading line items.
+
+        Only the actions that create, modify or remove a line item are refused; a tool that
+        cannot read the line item cannot find the one to post a score to.
+        """
+        self.xblock.lti_advantage_ags_mode = 'declarative'
+        _, lineitem_detail_url = self._create_line_item()
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly')
+
+        self.assertEqual(self.client.get(self.lineitem_endpoint).status_code, 200)
+        self.assertEqual(self.client.get(lineitem_detail_url).status_code, 200)
+
     def test_create_lineitem_invalid_resource_link_id(self):
         """
         Test the LTI AGS Lineitem creation when passing invalid resource link id.
@@ -449,6 +522,48 @@ class LtiAgsViewSetScoresTests(LtiAgsLineItemViewSetTestCase):
                 "pk": self.line_item.id
             }
         )
+
+    def test_create_score_ags_declarative(self):
+        """
+        Test that grade submission still works in declarative mode.
+
+        Declarative mode exists precisely so a tool can post grades against the line item the
+        platform created. Refusing the line item write actions there must not touch scores --
+        that would break the default configuration's whole purpose.
+        """
+        self.xblock.lti_advantage_ags_mode = 'declarative'
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/score')
+
+        response = self.client.post(
+            self.scores_endpoint,
+            data=json.dumps({
+                "timestamp": self.early_timestamp,
+                "scoreGiven": 83,
+                "scoreMaximum": 100,
+                "comment": "This is exceptional work.",
+                "activityProgress": LtiAgsScore.COMPLETED,
+                "gradingProgress": LtiAgsScore.FULLY_GRADED,
+                "userId": self.primary_user_id
+            }),
+            content_type="application/vnd.ims.lis.v1.score+json",
+        )
+
+        self.assertEqual(response.status_code, 201)
+        self.assertEqual(LtiAgsScore.objects.all().count(), 1)
+
+    def test_results_ags_declarative(self):
+        """
+        Test that reading results still works in declarative mode.
+        """
+        self.xblock.lti_advantage_ags_mode = 'declarative'
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/result.readonly')
+
+        results_endpoint = reverse(
+            'lti_consumer:lti-ags-view-results',
+            kwargs={"lti_config_id": self.lti_config.id, "pk": self.line_item.id},
+        )
+
+        self.assertEqual(self.client.get(results_endpoint).status_code, 200)
 
     def test_create_score(self):
         """
