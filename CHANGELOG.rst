@@ -19,6 +19,32 @@ Unreleased
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
 
+* Add structured logging across the LTI 1.3 launch and LTI Advantage AGS flows, so
+  a failed tool integration can be diagnosed from the logs alone:
+
+  * The OIDC launch start, the login redirect, the preflight response received from
+    the tool, the assembled launch message (including deep linking), and the final
+    hand-off to the browser.
+  * Access token issuance, recording requested versus granted scopes, and every
+    token scope check -- at ``WARNING`` when the check denies the request, naming
+    the required scopes against those the token carries. This is the most common
+    cause of an otherwise unexplained AGS ``403``.
+  * Every AGS request and its outcome. What the URL and the method identify is logged
+    from ``initial()`` before authentication, so a request is recorded even when its
+    credentials turn out to be invalid; the payload fields follow after authentication,
+    because reading them is what makes the body be parsed. ``finalize_response()`` logs
+    the outcome, summarizing the error keys and messages for an error response.
+
+  No JWTs, access tokens or client assertions are logged. Learner PII is kept out of
+  the logs: the ``name``/``email``/``preferred_username`` launch claims are redacted,
+  the custom claim is reduced to its parameter names, and the AGS ``userId`` and
+  ``comment`` fields are logged as a length only. Every tool-supplied value is escaped
+  and truncated -- on the launch path and on the AGS endpoints alike, including the
+  ``lti_config_id`` and line item id taken from the URL before authentication runs --
+  so it can neither bloat a log line nor forge a second one.
+* Log a permission denial that happens before the token scope check, which previously left
+  no trace at all beyond the status code.
+
 11.4.4 - 2026-10-26
 --------------------
 * Omit the LTI 1.3 ``resource_link`` claim from Deep Linking request
