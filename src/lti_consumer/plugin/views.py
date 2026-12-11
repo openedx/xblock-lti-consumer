@@ -139,6 +139,27 @@ def _parse_positive_int(value, default=None):
 log = logging.getLogger(__name__)
 
 
+def _custom_parameter_names(custom_parameters):
+    """
+    Return just the names of the custom parameters, for logging.
+
+    The values are not logged: parameter processors put per-learner data in them by design,
+    `${...}` templates resolve to things like an email, and a static parameter is a common
+    place for a tool credential.
+
+    `custom_parameters` is documented as a dict, but callers and existing tests also pass a
+    list of "key=value" strings, so both are handled. Anything else has no names to take.
+    """
+    if isinstance(custom_parameters, dict):
+        return list(custom_parameters.keys())
+    if isinstance(custom_parameters, (list, tuple)):
+        return [
+            param.split('=', 1)[0] for param in custom_parameters
+            if isinstance(param, str) and '=' in param
+        ]
+    return []
+
+
 def _truncate_for_log(value, max_len=200):
     """
     Stringify `value`, escape newlines and carriage returns, then truncate to `max_len`
@@ -349,18 +370,7 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
         user_id = launch_data.external_user_id if launch_data.external_user_id else launch_data.user_id
         user_role = launch_data.user_role
 
-        # custom_parameters is documented as a dict, but callers (and existing tests) also pass a
-        # list of "key=value" strings, so extract just the parameter names defensively either way.
-        custom_parameters = launch_data.custom_parameters
-        if isinstance(custom_parameters, dict):
-            custom_parameter_names = list(custom_parameters.keys())
-        elif isinstance(custom_parameters, (list, tuple)):
-            custom_parameter_names = [
-                param.split('=', 1)[0] for param in custom_parameters
-                if isinstance(param, str) and '=' in param
-            ]
-        else:
-            custom_parameter_names = []
+        custom_parameter_names = _custom_parameter_names(launch_data.custom_parameters)
 
         log.info(
             'LTI 1.3 launch data retrieved for lti_message_hint=%s: config_id=%s resource_link_id=%s '

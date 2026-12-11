@@ -13,7 +13,12 @@ from rest_framework.test import APITransactionTestCase
 
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.lti_1p3.extensions.rest_framework.permissions import LtiAgsPermissions
-from lti_consumer.plugin.views import _ags_field_value, _ags_payload_keys, _summarize_ags_error
+from lti_consumer.plugin.views import (
+    _ags_field_value,
+    _ags_payload_keys,
+    _custom_parameter_names,
+    _summarize_ags_error,
+)
 from lti_consumer.models import LtiAgsLineItem, LtiAgsScore, LtiConfiguration
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_xblock
 
@@ -86,6 +91,31 @@ class LtiAgsLogHelpersTest(TestBaseWithPatch):
     """
     Test the log-sanitizing helpers used by `LtiAgsLineItemViewset` request/response logging.
     """
+
+    def test_custom_parameter_names_takes_names_from_either_shape(self):
+        """
+        Test the custom parameter names are extracted without their values.
+
+        The values are deliberately not logged -- parameter processors put per-learner data in
+        them, and a static parameter is a common place for a tool credential.
+        """
+        self.assertEqual(
+            _custom_parameter_names({'due': '2026-01-01', 'api_key': 's3cr3t'}),
+            ['due', 'api_key'],
+        )
+        self.assertEqual(
+            _custom_parameter_names(['due=2026-01-01', 'api_key=s3cr3t']),
+            ['due', 'api_key'],
+        )
+
+    def test_custom_parameter_names_ignores_unusable_input(self):
+        """
+        Test a shape with no names to take yields none, rather than raising from a log call.
+        """
+        self.assertEqual(_custom_parameter_names(None), [])
+        self.assertEqual(_custom_parameter_names('due=2026-01-01'), [])
+        # List entries that are not "key=value" strings carry no name either.
+        self.assertEqual(_custom_parameter_names(['no-equals-sign', 42]), [])
 
     def test_ags_field_value_distinguishes_absent_from_null(self):
         """

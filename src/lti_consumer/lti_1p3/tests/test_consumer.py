@@ -1005,6 +1005,42 @@ class TestLtiAdvantageConsumer(TestCase):
             "return-url"
         )
 
+    @patch('lti_consumer.lti_1p3.consumer.log')
+    def test_deep_linking_launch_message_log_redacts_pii(self, mock_log):
+        """
+        Check the deep linking launch message is logged with learner PII redacted.
+
+        The resource link launch has its own test for this; deep linking assembles its message
+        on a separate path with its own pair of log calls, so the redaction has to hold there
+        independently.
+        """
+        self._setup_deep_linking()
+        self.lti_consumer.set_user_data(
+            user_id="1",
+            role="student",
+            full_name="Ada Lovelace",
+            email_address="ada@example.com",
+        )
+
+        self.lti_consumer.generate_launch_request(self.preflight_response)
+
+        summary_log = next(
+            call for call in mock_log.info.call_args_list
+            if 'Deep Linking launch request assembled' in call.args[0]
+        )
+        self.assertNotIn('Ada Lovelace', str(summary_log))
+        self.assertNotIn('ada@example.com', str(summary_log))
+
+        claims_log = next(
+            call for call in mock_log.debug.call_args_list
+            if 'Deep Linking launch request claims' in call.args[0]
+        )
+        logged_claims = claims_log.args[-1]
+
+        self.assertEqual(logged_claims['name'], '<redacted>')
+        self.assertEqual(logged_claims['email'], '<redacted>')
+        self.assertEqual(logged_claims['sub'], "1")
+
     def test_deep_linking_preflight_uses_deep_link_launch_url(self):
         """
         Ensure deep linking launches send the deep linking launch URL as target_link_uri during login initiation.
