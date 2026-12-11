@@ -29,18 +29,19 @@ Unreleased
     token scope check -- at ``WARNING`` when the check denies the request, naming
     the required scopes against those the token carries. This is the most common
     cause of an otherwise unexplained AGS ``403``.
-  * Every AGS request and its outcome, logged from ``initial()`` (before
-    authentication, so invalid credentials are logged too) and ``finalize_response()``,
-    with the error keys and messages summarized for error responses.
+  * Every AGS request and its outcome. What the URL and the method identify is logged
+    from ``initial()`` before authentication, so a request is recorded even when its
+    credentials turn out to be invalid; the payload fields follow after authentication,
+    because reading them is what makes the body be parsed. ``finalize_response()`` logs
+    the outcome, summarizing the error keys and messages for an error response.
 
   No JWTs, access tokens or client assertions are logged. Learner PII is kept out of
   the logs: the ``name``/``email``/``preferred_username`` launch claims are redacted,
-  and the AGS ``userId`` and ``comment`` fields are logged as a length only. Values
-  are truncated and newline-escaped so a tool-supplied payload cannot bloat or forge
-  log lines.
-* Escape and bound every tool-supplied value that reaches a log line on the launch path
-  and on the AGS endpoints, including the URL-derived ``lti_config_id`` and line item id
-  logged before authentication runs.
+  the custom claim is reduced to its parameter names, and the AGS ``userId`` and
+  ``comment`` fields are logged as a length only. Every tool-supplied value is escaped
+  and truncated -- on the launch path and on the AGS endpoints alike, including the
+  ``lti_config_id`` and line item id taken from the URL before authentication runs --
+  so it can neither bloat a log line nor forge a second one.
 * Log a permission denial that happens before the token scope check, which previously left
   no trace at all beyond the status code.
 
