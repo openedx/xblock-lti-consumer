@@ -18,6 +18,10 @@ Unreleased
 * Security: deny the AGS endpoints with HTTP 403 when Assignment and Grades
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
+* Return the NRPS memberships endpoint with HTTP 200 when a course member has
+  no user profile. The LMS course members API reads every member's profile
+  name, so a single profile-less user made the endpoint return HTTP 500; such
+  members are now listed with an empty name.
 
 11.4.4 - 2026-10-26
 --------------------
