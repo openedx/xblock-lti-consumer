@@ -58,6 +58,10 @@ Unreleased
   and truncated -- on the launch path and on the AGS endpoints alike, including the
   ``lti_config_id`` and line item id taken from the URL before authentication runs --
   so it can neither bloat a log line nor forge a second one.
+* Return the NRPS memberships endpoint with HTTP 200 when a course member has
+  no user profile. The LMS course members API reads every member's profile
+  name, so a single profile-less user made the endpoint return HTTP 500; such
+  members are now listed with an empty name.
 
 11.4.4 - 2026-10-26
 --------------------
