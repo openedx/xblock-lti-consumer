@@ -26,7 +26,7 @@ from lti_consumer.lti_1p3.exceptions import (
 from lti_consumer.lti_1p3.tests.utils import create_jwt
 from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration, LtiDlContentItem
-from lti_consumer.tests.test_utils import TestBaseWithPatch, make_xblock
+from lti_consumer.tests.test_utils import EnableLoggingMixin, TestBaseWithPatch, make_xblock
 from lti_consumer.utils import cache_lti_1p3_launch_data
 
 
@@ -137,7 +137,7 @@ class TestLti1p3KeysetEndpoint(TestBaseWithPatch):
 
 
 @ddt.ddt
-class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
+class TestLti1p3LaunchGateEndpoint(EnableLoggingMixin, TestBaseWithPatch):
     """
     Tests for the `launch_gate_endpoint` method.
     """
@@ -349,6 +349,28 @@ class TestLti1p3LaunchGateEndpoint(TestBaseWithPatch):
         content = response.content.decode('utf-8')
         self.assertIn("state", content)
         self.assertIn("hello-world", content)
+
+    def test_preflight_log_escapes_tool_supplied_values(self):
+        """
+        Test a tool-supplied preflight field cannot forge a log line.
+        """
+        params = {
+            "nonce": "nonce-value",
+            "state": "real\nWARNING forged log line",
+            "redirect_uri": "https://tool.example",
+            "client_id": self.config.lti_1p3_client_id,
+            "login_hint": self.launch_data.user_id,
+            "lti_message_hint": self.launch_data_key,
+        }
+
+        with self.assertLogs('lti_consumer', level='DEBUG') as logs:
+            response = self.client.get(self.url, params)
+
+        self.assertEqual(response.status_code, 200)
+        self.assertIn('real\\nWARNING forged log line', '\n'.join(logs.output))
+        # No line the request wrote may carry a real newline, not just the preflight one.
+        for line in logs.output:
+            self.assertNotIn('\n', line)
 
     def test_launch_callback_endpoint_fails(self):
         """

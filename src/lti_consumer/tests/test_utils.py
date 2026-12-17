@@ -2,6 +2,7 @@
 Utility functions used within unit tests
 """
 
+import logging
 import urllib
 from unittest.mock import Mock, patch
 
@@ -14,6 +15,22 @@ from xblock.fields import ScopeIds
 from xblock.runtime import DictKeyValueStore, KvsFieldData
 
 FAKE_USER_ID = 'fake_user_id'
+
+
+class EnableLoggingMixin:
+    """
+    Re-enable logging for the duration of each test.
+
+    `test.py` calls `logging.disable(logging.CRITICAL)` so that expected error logs do not
+    clutter the test output. That is global, and it also stops `assertLogs` from seeing
+    anything at all, so a test that asserts on what gets logged mixes this in.
+    """
+
+    def setUp(self):
+        super().setUp()
+        previously_disabled = logging.root.manager.disable
+        logging.disable(logging.NOTSET)
+        self.addCleanup(logging.disable, previously_disabled)
 
 
 def make_xblock(xblock_name, xblock_cls, attributes):

@@ -27,6 +27,37 @@ Unreleased
   grades against it, but the ``lineitem`` scope it needs to read that line item also
   let it create extra ones and, once DELETE worked, remove the platform's own along
   with its scores. Reads and grade submission are unaffected.
+* Add structured logging across the LTI 1.3 launch and LTI Advantage AGS flows, so
+  a failed tool integration can be diagnosed from the logs alone.
+
+  At ``INFO``:
+
+  * Every AGS request and its outcome -- one request/response pair per call. What the
+    URL and the method identify is logged from ``initial()`` before authentication, so
+    a request is recorded even when its credentials turn out to be invalid, and
+    ``finalize_response()`` logs the outcome, summarizing the error keys and messages
+    for an error response. An error response is logged at ``WARNING``.
+  * Access token issuance, recording requested against granted scopes, and every token
+    scope check -- at ``WARNING`` when the check denies the request, naming the accepted
+    scopes against those the token carries. This is the most common cause of an
+    otherwise unexplained AGS ``403``.
+  * A permission denial for an action that has no scope list, which is refused before the
+    token scope check runs and previously left no trace at all beyond the status code.
+
+  At ``DEBUG``, because they run on every launch of every block: the OIDC launch start,
+  the login redirect, the preflight response received from the tool, the assembled launch
+  message and its claims (deep linking included), the hand-off to the browser, and the
+  AGS request payload fields. Enable ``DEBUG`` for the ``lti_consumer`` loggers to see
+  them. The AGS payload is also read only after authentication has run, because reading
+  it is what makes the body be parsed.
+
+  No JWTs, access tokens or client assertions are logged. Learner PII is kept out of
+  the logs: the ``name``/``email``/``preferred_username`` launch claims are redacted,
+  the custom claim is reduced to its parameter names, and the AGS ``userId`` and
+  ``comment`` fields are logged as a length only. Every tool-supplied value is escaped
+  and truncated -- on the launch path and on the AGS endpoints alike, including the
+  ``lti_config_id`` and line item id taken from the URL before authentication runs --
+  so it can neither bloat a log line nor forge a second one.
 
 11.4.4 - 2026-10-26
 --------------------

@@ -28,10 +28,16 @@ from lti_consumer.lti_1p3.constants import (
     LTI_1P3_SYSTEM_ROLE_ADMINISTRATOR,
     LTI_PROCTORING_DATA_KEYS,
 )
-from lti_consumer.lti_1p3.consumer import LtiAdvantageConsumer, LtiConsumer1p3, LtiProctoringConsumer
+from lti_consumer.lti_1p3.consumer import (
+    LtiAdvantageConsumer,
+    LtiConsumer1p3,
+    LtiProctoringConsumer,
+    redact_pii_claims,
+)
 from lti_consumer.lti_1p3.deep_linking import LtiDeepLinking
 from lti_consumer.lti_1p3.exceptions import InvalidClaimValue, MissingRequiredClaim
 from lti_consumer.lti_1p3.nprs import LtiNrps
+from lti_consumer.tests.test_utils import EnableLoggingMixin
 
 # Variables required for testing and verification
 ISS = "http://test-platform.example/"
@@ -65,7 +71,7 @@ def _generate_token_request_data(token, scope):
 
 # Test classes
 @ddt.ddt
-class TestLti1p3Consumer(TestCase):
+class TestLti1p3Consumer(EnableLoggingMixin, TestCase):
     """
     Unit tests for LtiConsumer1p3
     """
@@ -300,6 +306,35 @@ class TestLti1p3Consumer(TestCase):
 
         self.assertEqual(actual_output, expected_output)
         self.assertCountEqual(actual_roles, expected_roles)
+
+    def test_launch_message_log_redacts_pii(self):
+        """
+        Check the assembled launch message is logged at DEBUG with learner PII redacted.
+        """
+        self._setup_lti_launch_data()
+        self.lti_consumer.set_user_data(
+            user_id="1",
+            role="student",
+            full_name="Ada Lovelace",
+            email_address="ada@example.com",
+        )
+
+        with self.assertLogs('lti_consumer.lti_1p3.consumer', level='DEBUG') as logs:
+            self._get_lti_message()
+
+        output = '\n'.join(logs.output)
+        # The launch path traces at DEBUG only: an operator turns it on to debug a tool.
+        for line in logs.output:
+            self.assertTrue(line.startswith('DEBUG:'), line)
+        self.assertIn('launch request assembled', output)
+        self.assertIn('launch request claims', output)
+        self.assertNotIn('Ada Lovelace', output)
+        self.assertNotIn('ada@example.com', output)
+        self.assertIn("'name': '<redacted>'", output)
+        self.assertIn("'email': '<redacted>'", output)
+        # Non-PII claims are still there, which is the point of logging the message.
+        self.assertIn("'sub': '1'", output)
+        self.assertIn('https://purl.imsglobal.org/spec/lti/claim/message_type', output)
 
     def test_check_no_user_data_error(self):
         """
@@ -714,8 +749,96 @@ class TestLti1p3Consumer(TestCase):
             self.lti_consumer.set_extra_claim(test_value)
 
 
+class TestRedactPiiClaims(TestCase):
+    """
+    Unit tests for `redact_pii_claims`, which keeps launch-message logging free of learner PII.
+    """
+
+    def test_pii_claims_are_replaced(self):
+        """
+        Name, email and the other optional identity claims must never reach the logs.
+        """
+        redacted = redact_pii_claims({
+            'name': 'Ada Lovelace',
+            'email': 'ada@example.com',
+            'preferred_username': 'ada',
+            'picture': 'http://example.com/ada.png',
+        })
+
+        self.assertEqual(
+            redacted,
+            {
+                'name': '<redacted>',
+                'email': '<redacted>',
+                'preferred_username': '<redacted>',
+                'picture': '<redacted>',
+            },
+        )
+
+    def test_non_pii_claims_are_kept(self):
+        """
+        The point of logging the launch message is to see the claims, so everything that is not
+        PII is passed through untouched -- including `sub`, the opaque platform-generated user
+        identifier needed to correlate a launch with the tool's own logs.
+        """
+        claims = {
+            'sub': 'a2b4c6d8',
+            'https://purl.imsglobal.org/spec/lti/claim/message_type': 'LtiResourceLinkRequest',
+            'https://purl.imsglobal.org/spec/lti/claim/roles': ['http://purl.imsglobal.org/vocab/lis/v2/x'],
+        }
+        self.assertEqual(redact_pii_claims(claims), claims)
+
+    def test_custom_claim_is_reduced_to_parameter_names(self):
+        """
+        The custom claim is not safe to log in full.
+
+        Parameter processors put per-learner data in it by design, `${...}` templates resolve
+        to things like an email or a name, and a static custom parameter is a common place for
+        a tool API key. Only the parameter names are logged, matching what
+        `launch_gate_endpoint` does with `custom_parameter_names`.
+        """
+        redacted = redact_pii_claims({
+            'https://purl.imsglobal.org/spec/lti/claim/custom': {
+                'user_email': 'ada@example.com',
+                'api_key': 's3cr3t',
+            },
+        })
+
+        self.assertEqual(
+            redacted,
+            {
+                'https://purl.imsglobal.org/spec/lti/claim/custom': {
+                    'custom_parameter_names': ['api_key', 'user_email'],
+                },
+            },
+        )
+
+    def test_session_data_claim_is_redacted(self):
+        """
+        `session_data` is the proctoring anti-CSRF token, checked against the tool's response.
+        Logging it would defeat the check it exists for.
+        """
+        redacted = redact_pii_claims({
+            'https://purl.imsglobal.org/spec/lti-ap/claim/session_data': 'anti-csrf-token',
+        })
+
+        self.assertEqual(
+            redacted,
+            {'https://purl.imsglobal.org/spec/lti-ap/claim/session_data': '<redacted>'},
+        )
+
+    def test_input_is_not_mutated(self):
+        """
+        The claims dict is signed into the id_token after being logged, so redaction must not
+        touch the original.
+        """
+        claims = {'name': 'Ada Lovelace', 'sub': 'a2b4c6d8'}
+        redact_pii_claims(claims)
+        self.assertEqual(claims['name'], 'Ada Lovelace')
+
+
 @ddt.ddt
-class TestLtiAdvantageConsumer(TestCase):
+class TestLtiAdvantageConsumer(EnableLoggingMixin, TestCase):
     """
     Unit tests for LtiAdvantageConsumer
     """
@@ -852,6 +975,35 @@ class TestLtiAdvantageConsumer(TestCase):
             decoded_token['https://purl.imsglobal.org/spec/lti-dl/claim/deep_linking_settings']['deep_link_return_url'],
             "return-url"
         )
+
+    def test_deep_linking_launch_message_log_redacts_pii(self):
+        """
+        Check the deep linking launch message is logged at DEBUG with learner PII redacted.
+
+        Deep linking assembles its message on a separate path with its own log calls, so the
+        redaction has to hold there independently of the resource link launch.
+        """
+        self._setup_deep_linking()
+        self.lti_consumer.set_user_data(
+            user_id="1",
+            role="student",
+            full_name="Ada Lovelace",
+            email_address="ada@example.com",
+        )
+
+        with self.assertLogs('lti_consumer.lti_1p3.consumer', level='DEBUG') as logs:
+            self.lti_consumer.generate_launch_request(self.preflight_response)
+
+        output = '\n'.join(logs.output)
+        for line in logs.output:
+            self.assertTrue(line.startswith('DEBUG:'), line)
+        self.assertIn('Deep Linking launch request assembled', output)
+        self.assertIn('Deep Linking launch request claims', output)
+        self.assertNotIn('Ada Lovelace', output)
+        self.assertNotIn('ada@example.com', output)
+        self.assertIn("'name': '<redacted>'", output)
+        self.assertIn("'email': '<redacted>'", output)
+        self.assertIn("'sub': '1'", output)
 
     def test_deep_linking_preflight_uses_deep_link_launch_url(self):
         """

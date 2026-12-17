@@ -13,8 +13,16 @@ from opaque_keys.edx.keys import UsageKey
 from rest_framework.test import APITransactionTestCase
 
 from lti_consumer.lti_xblock import LtiConsumerXBlock
+from lti_consumer.lti_1p3.extensions.rest_framework.permissions import LtiAgsPermissions
+from lti_consumer.plugin.views import (
+    _ags_field_value,
+    _ags_payload_keys,
+    _custom_parameter_names,
+    _summarize_ags_error,
+    _truncate_for_log,
+)
 from lti_consumer.models import LtiAgsLineItem, LtiAgsScore, LtiConfiguration
-from lti_consumer.tests.test_utils import TestBaseWithPatch, make_xblock
+from lti_consumer.tests.test_utils import EnableLoggingMixin, TestBaseWithPatch, make_xblock
 
 
 class LtiAgsLineItemViewSetTestCase(APITransactionTestCase, TestBaseWithPatch):
@@ -82,7 +90,82 @@ class LtiAgsLineItemViewSetTestCase(APITransactionTestCase, TestBaseWithPatch):
 
 
 @ddt.ddt
-class LtiAgsViewSetTokenTests(LtiAgsLineItemViewSetTestCase):
+class LtiAgsLogHelpersTest(TestBaseWithPatch):
+    """
+    Test the log-sanitizing helpers used by `LtiAgsLineItemViewset` request/response logging.
+    """
+
+    def test_truncate_for_log(self):
+        """
+        Test a tool-supplied value is escaped, capped, and escaped before it is capped.
+        """
+        # Unescaped, either of these forges what looks like a second log line.
+        self.assertEqual(_truncate_for_log('real\nFAKE\rLINE'), 'real\\nFAKE\\rLINE')
+        self.assertEqual(len(_truncate_for_log('x' * 500)), 200)
+        # Escaping after truncating would expand 200 newlines back out to 400 characters.
+        self.assertEqual(_truncate_for_log('\n' * 500), '\\n' * 100)
+
+    @ddt.data(
+        # An absent key and an explicit null must not look the same: an AGS "erase score"
+        # request nulls `scoreGiven` rather than omitting it.
+        ({}, 'scoreGiven', 'missing'),
+        ({'scoreGiven': None}, 'scoreGiven', 'None'),
+        # A score of 0 is a real score, not a falsy value to swallow.
+        ({'scoreGiven': 0}, 'scoreGiven', '0'),
+        ({'resourceId': 'x' * 500}, 'resourceId', 'x' * 200),
+        # `userId` and `comment` carry a persistent identifier and arbitrary free text, so
+        # only their length is logged -- on the same missing/None convention.
+        ({'userId': 'abc123'}, 'userId', '<6 chars>'),
+        ({'comment': 'nice work'}, 'comment', '<9 chars>'),
+        ({}, 'comment', 'missing'),
+        ({'userId': None}, 'userId', 'None'),
+        # A JSON array body supports no key lookup at all; 'n/a' is reserved for that.
+        (['not', 'a', 'mapping'], 'scoreGiven', 'n/a'),
+    )
+    @ddt.unpack
+    def test_ags_field_value(self, payload, field, expected):
+        """
+        Test each payload shape maps to the value that gets logged.
+        """
+        self.assertEqual(_ags_field_value(payload, field), expected)
+
+    def test_ags_payload_keys(self):
+        """
+        Test the key list is capped by count, and each key by length.
+        """
+        keys = _ags_payload_keys({f'key{i}': i for i in range(50)}, max_keys=20)
+        self.assertEqual(len(keys), 21)
+        self.assertEqual(keys[-1], '<+30 more>')
+
+        self.assertEqual(_ags_payload_keys({'k' * 500: 1}, max_len=50), ['k' * 50])
+        self.assertEqual(_ags_payload_keys(['not', 'a', 'mapping']), [])
+
+    def test_summarize_ags_error(self):
+        """
+        Test a DRF error body is reduced to one message per field, and other shapes pass through.
+        """
+        self.assertEqual(
+            _summarize_ags_error({'scoreMaximum': ['is required', 'and must be positive']}),
+            {'scoreMaximum': 'is required'},
+        )
+        self.assertEqual(_summarize_ags_error({'detail': 'not a list'}), {'detail': 'not a list'})
+        self.assertEqual(len(_summarize_ags_error({'detail': ['x' * 500]})['detail']), 200)
+        self.assertEqual(_summarize_ags_error('plain string error'), 'plain string error')
+
+    def test_custom_parameter_names(self):
+        """
+        Test the parameter names are logged without their values.
+        """
+        self.assertEqual(
+            _custom_parameter_names({'due': '2026-01-01', 'api_key': 's3cr3t'}),
+            ['due', 'api_key'],
+        )
+        # Nothing with names to take, so nothing to log -- and nothing to raise from a log call.
+        self.assertEqual(_custom_parameter_names(None), [])
+
+
+@ddt.ddt
+class LtiAgsViewSetTokenTests(EnableLoggingMixin, LtiAgsLineItemViewSetTestCase):
     """
     Test `LtiAgsLineItemViewset` token based requests/responses.
     """
@@ -122,6 +205,128 @@ class LtiAgsViewSetTokenTests(LtiAgsLineItemViewSetTestCase):
         self._set_lti_token()
         response = self.client.get(self.lineitem_endpoint)
         self.assertEqual(response.status_code, 403)
+
+    def test_denied_request_is_logged_with_a_reason(self):
+        """
+        Test a 403 is explainable from the logs alone: the request, the reason, the outcome.
+        """
+        self._set_lti_token()
+
+        with self.assertLogs('lti_consumer', level='INFO') as logs:
+            response = self.client.get(self.lineitem_endpoint)
+
+        self.assertEqual(response.status_code, 403)
+        output = '\n'.join(logs.output)
+
+        self.assertIn('INFO:lti_consumer.plugin.views:LTI AGS request received', output)
+        # The scope check says why, naming what was accepted against what the token granted.
+        self.assertIn('LTI 1.3 token scope check', output)
+        self.assertIn('accepted_scopes_any_of=[\'https://purl.imsglobal.org/spec/lti-ags/scope/lineitem', output)
+        self.assertIn('granted=False', output)
+        # The outcome is an error, so the response line is a WARNING rather than an INFO.
+        self.assertIn('WARNING:lti_consumer.plugin.views:LTI AGS response returned', output)
+        self.assertIn('status_code=403', output)
+
+    def test_log_lines_cannot_be_forged_from_the_url(self):
+        """
+        Test a newline in the URL cannot forge a log line, on any line the request writes.
+
+        `initial()` logs before authentication and before throttling, and DRF's default
+        `[^/.]+` lookup matches a decoded newline, so an unauthenticated caller could
+        otherwise write a log line of their choosing by requesting `/lti-ags/1%0AFORGED`.
+        """
+        base = reverse(
+            'lti_consumer:lti-ags-view-list',
+            kwargs={"lti_config_id": self.lti_config.id},
+        )
+
+        with self.assertLogs('lti_consumer', level='INFO') as logs:
+            response = self.client.get(f'{base}/1%0AFORGED')
+
+        # Routed to the view and logged before authentication rejected it.
+        self.assertIn(response.status_code, (401, 403))
+        # Both the request line and the response line carry the id, escaped.
+        self.assertEqual(sum('FORGED' in line for line in logs.output), 2)
+        for line in logs.output:
+            self.assertNotIn('\n', line)
+
+    def test_denial_before_the_scope_check_is_logged(self):
+        """
+        Test a denial that never reaches the token scope check still leaves a trace.
+
+        `get_permission_scopes` returns [] for an action it does not know, and
+        `has_permission` then refuses without calling `check_token` -- so the scope comparison
+        that explains every other 403 never runs.
+        """
+        request = Mock()
+        request.headers = {'Authorization': 'Bearer token'}
+        view = Mock()
+        view.action = 'an-action-with-no-scopes'
+
+        permission = LtiAgsPermissions()
+        self.assertEqual(permission.get_permission_scopes(request, view), [])
+
+        with self.assertLogs('lti_consumer', level='WARNING') as logs:
+            allowed = permission.has_permission(request, view)
+
+        self.assertFalse(allowed)
+        request.lti_consumer.check_token.assert_not_called()
+        self.assertIn('no scopes are defined', logs.output[0])
+        self.assertIn('an-action-with-no-scopes', logs.output[0])
+
+    def test_unparseable_body_is_rejected_by_authentication_first(self):
+        """
+        Test the body is not parsed before `super().initial()` has authenticated the request.
+
+        Reading `request.data` is what makes DRF parse the body. Doing that first turned an
+        unparseable body into a 400 (and a wrong Content-Type into a 415) before authentication
+        could reject it, and the parse error was raised from inside the logging call's own
+        arguments -- so the one request most worth a log line produced none at all.
+        """
+        with self.assertLogs('lti_consumer', level='DEBUG') as logs:
+            response = self.client.post(
+                self.lineitem_endpoint,
+                data='{not valid json',
+                content_type='application/vnd.ims.lis.v2.lineitem+json',
+            )
+
+        # Rejected by authentication/permissions, not by the body parser: a 400 or a 415 here
+        # would mean the body had been parsed before the credentials were checked.
+        self.assertEqual(response.status_code, 403)
+        output = '\n'.join(logs.output)
+        self.assertIn('LTI AGS request received', output)
+        # Even with DEBUG on, the payload line is never reached, so the body is never parsed.
+        self.assertNotIn('LTI AGS request payload', output)
+
+    def test_accepted_request_is_logged_with_its_outcome(self):
+        """
+        Test an accepted request logs the same request/response pair, with no error summary.
+        """
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly')
+
+        with self.assertLogs('lti_consumer.plugin.views', level='INFO') as logs:
+            response = self.client.get(self.lineitem_endpoint)
+
+        self.assertEqual(response.status_code, 200)
+        output = '\n'.join(logs.output)
+        self.assertIn('INFO:lti_consumer.plugin.views:LTI AGS request received', output)
+        self.assertIn('INFO:lti_consumer.plugin.views:LTI AGS response returned', output)
+        self.assertIn('status_code=200 error=None', output)
+
+    def test_request_payload_is_logged_at_debug(self):
+        """
+        Test the payload fields are DEBUG, and are only read once DEBUG is on.
+        """
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-ags/scope/lineitem.readonly')
+
+        with self.assertLogs('lti_consumer.plugin.views', level='DEBUG') as logs:
+            response = self.client.get(f'{self.lineitem_endpoint}?resource_id=rid')
+
+        self.assertEqual(response.status_code, 200)
+        payload_line = next(line for line in logs.output if 'LTI AGS request payload' in line)
+        self.assertTrue(payload_line.startswith('DEBUG:'), payload_line)
+        self.assertIn("payload_keys=['resource_id']", payload_line)
+        self.assertIn('scoreGiven=missing', payload_line)
 
 
 @ddt.ddt

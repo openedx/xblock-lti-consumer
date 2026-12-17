@@ -139,6 +139,35 @@ def _parse_positive_int(value, default=None):
 log = logging.getLogger(__name__)
 
 
+def _custom_parameter_names(custom_parameters):
+    """
+    Return just the names of the custom parameters, for logging.
+
+    The values are not logged: parameter processors put per-learner data in them by design,
+    `${...}` templates resolve to things like an email, and a static parameter is a common
+    place for a tool credential.
+
+    Anything that is not a dict has no names to take. This is logged before
+    `set_custom_parameters` runs, which is what rejects a non-dict for the launch itself, so
+    the check keeps the logging from being the first thing to fail.
+    """
+    if isinstance(custom_parameters, dict):
+        return list(custom_parameters.keys())
+    return []
+
+
+def _truncate_for_log(value, max_len=200):
+    """
+    Stringify `value`, escape newlines and carriage returns, then truncate to `max_len`
+    characters.
+
+    Escaping keeps a tool-supplied value from forging additional, fake-looking log lines, and
+    truncating keeps an oversized one from blowing up the line. The order matters: escaping
+    after truncating would let `max_len` newlines expand back out to `2 * max_len` characters.
+    """
+    return str(value).replace('\n', '\\n').replace('\r', '\\r')[:max_len]
+
+
 def has_block_access(user, block, course_key):
     """
     Checks if a user has access to given xblock.
@@ -336,6 +365,29 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
         # Set sub and roles claims.
         user_id = launch_data.external_user_id if launch_data.external_user_id else launch_data.user_id
         user_role = launch_data.user_role
+
+        custom_parameter_names = _custom_parameter_names(launch_data.custom_parameters)
+
+        log.debug(
+            'LTI 1.3 launch data retrieved for lti_message_hint=%s: config_id=%s resource_link_id=%s '
+            'message_type=%s user_id=%s user_role=%s context_id=%s context_type=%s has_name=%s '
+            'has_email=%s has_preferred_username=%s custom_parameter_names=%s '
+            'deep_linking_content_item_id=%s.',
+            _truncate_for_log(lti_message_hint),
+            config_id,
+            launch_data.resource_link_id,
+            launch_data.message_type,
+            user_id,
+            user_role,
+            launch_data.context_id,
+            launch_data.context_type,
+            bool(launch_data.name),
+            bool(launch_data.email),
+            bool(launch_data.preferred_username),
+            custom_parameter_names,
+            launch_data.deep_linking_content_item_id,
+        )
+
         lti_consumer.set_user_data(
             user_id=user_id,
             role=user_role,
@@ -382,6 +434,23 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
 
         # Retrieve preflight response.
         preflight_response = request_params.dict()
+
+        log.debug(
+            # state/nonce are single-use, tool-generated correlation values (not credentials) --
+            # logging them lets a specific launch attempt be matched against the tool's own logs.
+            'LTI 1.3 authentication request (preflight response) received from tool for config_id=%s: '
+            'redirect_uri=%s client_id=%s state=%s nonce=%s response_type=%s response_mode=%s '
+            'scope=%s prompt=%s.',
+            config_id,
+            _truncate_for_log(preflight_response.get('redirect_uri')),
+            _truncate_for_log(preflight_response.get('client_id')),
+            _truncate_for_log(preflight_response.get('state')),
+            _truncate_for_log(preflight_response.get('nonce')),
+            _truncate_for_log(preflight_response.get('response_type')),
+            _truncate_for_log(preflight_response.get('response_mode')),
+            _truncate_for_log(preflight_response.get('scope')),
+            _truncate_for_log(preflight_response.get('prompt')),
+        )
 
         # Set LTI Launch URL.
         context.update({'launch_url': preflight_response.get("redirect_uri")})
@@ -457,6 +526,16 @@ def launch_gate_endpoint(request, suffix=None):  # pylint: disable=unused-argume
             'launch_url': context['launch_url']
         }
         track_event('xblock.launch_request', event)
+
+        log.debug(
+            'LTI 1.3 launch handed off to browser for config_id=%s resource_link_id=%s user_id=%s '
+            'launch_url=%s: Open edX finished building the launch successfully; any failure past this '
+            "point happens in the browser-to-tool POST and on the tool's own server, outside these logs.",
+            config_id,
+            launch_data.resource_link_id,
+            user_id,
+            context['launch_url'],
+        )
 
         return render(request, 'html/lti_1p3_launch.html', context)
     except Lti1p3Exception as exc:
@@ -765,6 +844,67 @@ def deep_linking_content_endpoint(request, lti_config_id):
     })
 
 
+# Fields that may carry PII or arbitrary tool-supplied free text (a persistent external user
+# identifier, and a free-text comment). Logged as a length only, never their content -- the rest
+# of the AGS fields are grading metadata (scores, progress enums, resource ids) safe to log as-is.
+_AGS_REDACTED_LOG_FIELDS = frozenset({'userId', 'comment'})
+
+
+def _ags_field_value(payload, field, max_len=200):
+    """
+    Return a log-safe representation of `field` from an AGS request payload.
+
+    Escaped and truncated by `_truncate_for_log`. Returns 'n/a' if `payload` does not support
+    key lookup at all, and 'missing' if the key is absent -- as opposed to an explicit `null`,
+    which is logged as 'None', so the two remain distinguishable (e.g. an AGS "erase score"
+    request explicitly nulls `scoreGiven` rather than omitting it). Fields in
+    `_AGS_REDACTED_LOG_FIELDS` are logged as a length only, and follow the same convention:
+    'missing', 'None', or '<N chars>'.
+    """
+    if not hasattr(payload, 'get'):
+        return 'n/a'
+    if field not in payload:
+        return 'missing'
+    value = payload.get(field)
+    if field in _AGS_REDACTED_LOG_FIELDS:
+        return 'None' if value is None else f'<{len(str(value))} chars>'
+    return _truncate_for_log(value, max_len)
+
+
+def _ags_payload_keys(payload, max_keys=20, max_len=50):
+    """
+    Return a log-safe list of the payload's top-level keys.
+
+    The keys come straight from the tool, so they get the same escaping as values -- an
+    unescaped newline in a key forges a second log line just as well as one in a value -- and
+    the list is capped so a payload with very many keys can't blow up the line by count.
+    """
+    if not hasattr(payload, 'keys'):
+        return []
+    all_keys = list(payload.keys())
+    keys = [_truncate_for_log(key, max_len) for key in all_keys[:max_keys]]
+    if len(all_keys) > max_keys:
+        keys.append(f'<+{len(all_keys) - max_keys} more>')
+    return keys
+
+
+def _summarize_ags_error(response_data, max_len=200):
+    """
+    Build a short, log-safe summary of a DRF AGS error response body: for each
+    top-level key, the first error message escaped and truncated by `_truncate_for_log`,
+    so a malformed or huge tool-supplied payload can't blow up or forge a log line.
+    """
+    if isinstance(response_data, dict):
+        summary = {}
+        for key, value in response_data.items():
+            if isinstance(value, (list, tuple)) and value:
+                summary[key] = _truncate_for_log(value[0], max_len)
+            else:
+                summary[key] = _truncate_for_log(value, max_len)
+        return summary
+    return _truncate_for_log(response_data, max_len)
+
+
 class LtiAgsLineItemViewset(viewsets.ModelViewSet):
     """
     LineItem endpoint implementation from LTI Advantage.
@@ -793,6 +933,96 @@ class LtiAgsLineItemViewset(viewsets.ModelViewSet):
         'resource_id',
         'tag'
     ]
+
+    def initial(self, request, *args, **kwargs):
+        """
+        Log every incoming LTI AGS request (line item list/create/read/update/delete, score
+        submission, result retrieval), in two parts.
+
+        What is known from the URL and method is logged first, at INFO, before authentication
+        and permission checks run, so a request is logged even when the tool's credentials turn
+        out to be invalid. With the response line in `finalize_response` that gives one
+        request/response pair per AGS call at INFO, which is what a 403 or a silently dropped
+        grade has to be matched against.
+
+        The payload itself is DEBUG -- it is the detail an operator turns on while debugging a
+        specific tool. It is also read only after `super().initial()`, because reading
+        `request.data` is what makes DRF parse the body: doing that first would turn an
+        unparseable body or a wrong Content-Type into a 400/415 before authentication could
+        return 401, and the parse error would be raised from inside the logging call itself --
+        losing the log line for exactly the malformed request worth having one for.
+        """
+        # Logged before authentication and throttling, straight off the URL. `lti_config_id`
+        # is `[-\w]+` so it cannot carry a newline, but it is unbounded in length; `pk` uses
+        # DRF's default `[^/.]+` lookup, which does match a decoded newline.
+        lti_config_id = _truncate_for_log(self.kwargs.get('lti_config_id'))
+        line_item_id = _truncate_for_log(self.kwargs.get('pk'))
+
+        log.info(
+            'LTI AGS request received: action=%s method=%s lti_config_id=%s line_item_id=%s.',
+            self.action,
+            request.method,
+            lti_config_id,
+            line_item_id,
+        )
+
+        super().initial(request, *args, **kwargs)
+
+        # Guarded so that reading and escaping ten payload fields -- and parsing the body at
+        # all, for a method DRF would not otherwise parse -- only happens when DEBUG is on.
+        if log.isEnabledFor(logging.DEBUG):
+            payload = request.data if request.method in ('POST', 'PUT', 'PATCH') else request.query_params
+
+            log.debug(
+                'LTI AGS request payload: action=%s method=%s lti_config_id=%s line_item_id=%s '
+                'payload_keys=%s resourceId=%s resourceLinkId=%s scoreMaximum=%s userId=%s '
+                'scoreGiven=%s activityProgress=%s gradingProgress=%s comment=%s timestamp=%s.',
+                self.action,
+                request.method,
+                lti_config_id,
+                line_item_id,
+                _ags_payload_keys(payload),
+                _ags_field_value(payload, 'resourceId'),
+                _ags_field_value(payload, 'resourceLinkId'),
+                _ags_field_value(payload, 'scoreMaximum'),
+                _ags_field_value(payload, 'userId'),
+                _ags_field_value(payload, 'scoreGiven'),
+                _ags_field_value(payload, 'activityProgress'),
+                _ags_field_value(payload, 'gradingProgress'),
+                _ags_field_value(payload, 'comment'),
+                _ags_field_value(payload, 'timestamp'),
+            )
+
+    def finalize_response(self, request, response, *args, **kwargs):
+        """
+        Log the outcome of every LTI AGS request (status code, and error
+        keys/messages when the response is an error) so a failed tool
+        integration call can be matched against what was logged in `initial`.
+        """
+        response = super().finalize_response(request, response, *args, **kwargs)
+
+        is_error = response.status_code >= 400
+        # Escaped for the same reason as in `initial`: these are the URL kwargs, and `pk` can
+        # carry a decoded newline. An error response is logged at WARNING, so an unescaped one
+        # would forge a line at the level least likely to be filtered out.
+        lti_config_id = _truncate_for_log(self.kwargs.get('lti_config_id'))
+        line_item_id = _truncate_for_log(self.kwargs.get('pk'))
+
+        # Errors are the actionable case -- a tool integration that is failing -- so they are
+        # logged at WARNING, where they survive a deployment that filters INFO away.
+        log_at = log.warning if is_error else log.info
+        log_at(
+            'LTI AGS response returned: action=%s method=%s lti_config_id=%s line_item_id=%s '
+            'status_code=%s error=%s.',
+            getattr(self, 'action', None),
+            request.method,
+            lti_config_id,
+            line_item_id,
+            response.status_code,
+            _summarize_ags_error(response.data) if is_error else None,
+        )
+
+        return response
 
     def get_queryset(self):
         lti_configuration = self.request.lti_configuration

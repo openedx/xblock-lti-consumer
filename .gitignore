@@ -15,6 +15,7 @@ codekit-config.json
 
 ### Testing artifacts
 .coverage
+coverage.xml
 var/
 
 # virtualenvironment
