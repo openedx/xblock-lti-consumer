@@ -2,6 +2,7 @@
 Compatibility layer to isolate core-platform method calls from implementation.
 """
 import logging
+from collections import defaultdict
 from typing import Callable
 
 from django.conf import settings
@@ -320,11 +321,16 @@ def batch_get_or_create_externalids(users):  # pragma: nocover
     return ExternalId.batch_get_or_create_user_ids(users, 'lti')
 
 
-def get_course_members(course_key):  # pragma: nocover
+def get_course_members(course_key):
     """
     Returns a dict containing all users associated with the given course
+
+    The LMS implementation reads ``user.profile.name`` for every member, so a
+    single member without a ``UserProfile`` row makes it raise. In that case the
+    members are rebuilt here with an empty name for the profile-less users.
     """
     # pylint: disable=import-error,import-outside-toplevel
+    from common.djangoapps.student.models import UserProfile
     from lms.djangoapps.course_api.api import get_course_members as core_get_course_members
     from lms.djangoapps.course_api.exceptions import OverEnrollmentLimitException
 
@@ -332,6 +338,54 @@ def get_course_members(course_key):  # pragma: nocover
         return core_get_course_members(course_key)
     except OverEnrollmentLimitException as ex:
         raise LtiError('NRPS is not available for {}'.format(course_key)) from ex
+    except UserProfile.DoesNotExist as ex:
+        # ``User.profile.RelatedObjectDoesNotExist`` subclasses ``UserProfile.DoesNotExist``.
+        log.warning(
+            "A member of %s has no user profile (%s); rebuilding the course members with empty names.",
+            course_key,
+            ex,
+        )
+        return _get_course_members_allowing_missing_profiles(course_key)
+
+
+def _get_course_members_allowing_missing_profiles(course_key):
+    """
+    Mirror the LMS ``get_course_members``, using an empty name for users without a profile.
+    """
+    # pylint: disable=import-error,import-outside-toplevel
+    from common.djangoapps.student.models import CourseAccessRole, CourseEnrollment
+
+    limit = settings.COURSE_MEMBER_API_ENROLLMENT_LIMIT
+    if CourseEnrollment.get_active_enrollments_in_course(course_key)[limit:][:1].exists():
+        raise LtiError('NRPS is not available for {}'.format(course_key))
+
+    def make_user_info_dict(user, enrollment_mode=None):
+        # ``RelatedObjectDoesNotExist`` is also an ``AttributeError``, so a missing profile reads as None.
+        profile = getattr(user, 'profile', None)
+        return {
+            'id': user.id,
+            'username': user.username,
+            'email': user.email,
+            'name': profile.name if profile is not None else '',
+            'enrollment_mode': enrollment_mode,
+        }
+
+    user_roles = defaultdict(list)
+    user_info = {}
+
+    for enrollment in CourseEnrollment.get_active_enrollments_in_course(course_key):
+        user_roles[enrollment.user_id].append('student')
+        user_info[enrollment.user_id] = make_user_info_dict(enrollment.user, enrollment.mode)
+
+    for access_role in CourseAccessRole.access_roles_in_course(course_key):
+        user_roles[access_role.user_id].append(access_role.role)
+        if access_role.user_id not in user_info:
+            user_info[access_role.user_id] = make_user_info_dict(access_role.user)
+
+    for user_id, info in user_info.items():
+        info['roles'] = user_roles[user_id]
+
+    return user_info
 
 
 def request_cached(func) -> Callable[[Callable], Callable]:
