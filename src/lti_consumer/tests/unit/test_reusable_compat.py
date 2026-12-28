@@ -20,8 +20,11 @@ import lti_consumer
 from lti_consumer.plugin import compat
 
 CMS_MODULE = 'cms.djangoapps.contentstore.views.course'
-AUTH_MODULE = 'common.djangoapps.student.auth'
 ROLES_MODULE = 'common.djangoapps.student.roles'
+AUTHZ_DECORATORS_MODULE = 'openedx.core.djangoapps.authz.decorators'
+AUTHZ_CONSTANTS_MODULE = 'openedx.core.djangoapps.authz.constants'
+AUTHZ_PERMISSIONS_MODULE = 'openedx_authz.authz'
+EDIT_COURSE_CONTENT = 'courses.edit_course_content'
 
 SOURCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(lti_consumer.__file__)))
 
@@ -105,8 +108,23 @@ print(json.dumps(ATTEMPTS))
 '''
 
 
+def authz_modules(check):
+    """Return the AuthZ modules to inject, with ``check`` as ``user_has_course_permission``."""
+    decorators = ModuleType(AUTHZ_DECORATORS_MODULE)
+    decorators.user_has_course_permission = check
+    constants = ModuleType(AUTHZ_CONSTANTS_MODULE)
+    constants.LegacyAuthoringPermission = SimpleNamespace(READ='read', WRITE='write')
+    permissions = ModuleType(AUTHZ_PERMISSIONS_MODULE)
+    permissions.COURSES_EDIT_COURSE_CONTENT = SimpleNamespace(identifier=EDIT_COURSE_CONTENT)
+    return {
+        AUTHZ_DECORATORS_MODULE: decorators,
+        AUTHZ_CONSTANTS_MODULE: constants,
+        AUTHZ_PERMISSIONS_MODULE: permissions,
+    }
+
+
 class StudioAccessibleCourseKeysAdapterTests(SimpleTestCase):
-    """The CMS catalog proposes candidates and each one is re-checked for Studio read access.
+    """The CMS catalog proposes candidates and each one is re-checked for the course permission.
 
     The catalog's AccessListFallback branch can list every course, so the per-course
     check is what stops one stale course-less role row from exposing every course and
@@ -114,21 +132,19 @@ class StudioAccessibleCourseKeysAdapterTests(SimpleTestCase):
     """
 
     def seams(self, candidates=None, readable=(), **kwargs):
-        """Return the modules to inject, the fake catalog call and the fake read check."""
+        """Return the modules to inject, the fake catalog call and the fake permission check."""
         catalog = Mock(return_value=(candidates or [], []), **kwargs)
         cms = ModuleType(CMS_MODULE)
         cms.get_courses_accessible_to_user = catalog
-        read_access = Mock(side_effect=lambda _user, course_key: course_key in readable)
-        auth = ModuleType(AUTH_MODULE)
-        auth.has_studio_read_access = read_access
-        return {CMS_MODULE: cms, AUTH_MODULE: auth}, catalog, read_access
+        check = Mock(side_effect=lambda _user, _permission, course_key, **_fallback: course_key in readable)
+        return {CMS_MODULE: cms, **authz_modules(check)}, catalog, check
 
     def test_catalog_candidates_are_rechecked_per_course(self):
         first = CourseLocator('Org', 'Course', 'Run')
         second = CourseLocator('Org', 'Other', 'Run')
         denied = CourseLocator('Org', 'Denied', 'Run')
         user = SimpleNamespace(is_authenticated=True, username='author')
-        modules, candidates, read_access = self.seams([
+        modules, candidates, check = self.seams([
             SimpleNamespace(id=first),
             SimpleNamespace(id=first),
             SimpleNamespace(id=second),
@@ -147,22 +163,61 @@ class StudioAccessibleCourseKeysAdapterTests(SimpleTestCase):
         self.assertIs(request.user, user)
         # Caller-controlled GET filters are never forwarded to the catalog method.
         self.assertEqual(request.GET, {})
-        # Only the deduplicated normal course keys are re-checked, once each.
-        self.assertCountEqual(read_access.call_args_list, [call(user, first), call(user, second), call(user, denied)])
+        # Only the deduplicated normal course keys are re-checked, once each. Legacy Studio
+        # read access applies when AuthZ is off, so legacy Staff keep read-only access.
+        self.assertCountEqual(check.call_args_list, [
+            call(user, EDIT_COURSE_CONTENT, course_key, legacy_permission='read')
+            for course_key in (first, second, denied)
+        ])
 
     def test_platform_failures_surface(self):
         user = SimpleNamespace(is_authenticated=True)
-        cms, _candidates, _read_access = self.seams(side_effect=RuntimeError('CMS unavailable'))
+        cms, _candidates, _check = self.seams(side_effect=RuntimeError('CMS unavailable'))
         with patch.dict('sys.modules', cms):
             # Never swallowed into a denial or an allow.
             with self.assertRaisesRegex(RuntimeError, 'CMS unavailable'):
                 compat.get_studio_accessible_course_keys(user)
 
-        modules, _candidates, read_access = self.seams([SimpleNamespace(id=CourseLocator('Org', 'Course', 'Run'))])
-        read_access.side_effect = RuntimeError('permission backend unavailable')
+        modules, _candidates, check = self.seams([SimpleNamespace(id=CourseLocator('Org', 'Course', 'Run'))])
+        check.side_effect = RuntimeError('permission backend unavailable')
         with patch.dict('sys.modules', modules):
             with self.assertRaisesRegex(RuntimeError, 'permission backend unavailable'):
                 compat.get_studio_accessible_course_keys(user)
+
+
+class ManageCourseConfigurationsCompatTests(SimpleTestCase):
+    """Creating and updating follow the AuthZ course flag, with the legacy Admin role as fallback."""
+
+    def can_manage(self, authz_enabled, authz_allowed=False, legacy_admin=False):
+        """Return the adapter's answer over fakes that follow the platform's flag semantics."""
+        user = object()
+        course_key = CourseLocator('Org', 'Course', 'Run')
+        check = Mock(side_effect=lambda _user, _permission, _key, legacy_permission=None, default_fallback=False: (
+            authz_allowed if authz_enabled else default_fallback
+        ))
+        instructor_role = Mock()
+        instructor_role.return_value.has_user.return_value = legacy_admin
+        roles = ModuleType(ROLES_MODULE)
+        roles.CourseInstructorRole = instructor_role
+        with patch.dict('sys.modules', {ROLES_MODULE: roles, **authz_modules(check)}):
+            result = compat.user_can_manage_course_configurations(user, course_key)
+        # No legacy READ or WRITE permission is passed: both would let legacy Staff in.
+        check.assert_called_once_with(user, EDIT_COURSE_CONTENT, course_key, default_fallback=legacy_admin)
+        instructor_role.assert_called_once_with(course_key)
+        instructor_role.return_value.has_user.assert_called_once_with(user)
+        return result
+
+    def test_authz_permission_decides_when_the_flag_is_on(self):
+        self.assertTrue(self.can_manage(authz_enabled=True, authz_allowed=True))
+        self.assertFalse(self.can_manage(authz_enabled=True, authz_allowed=False))
+        # A leftover legacy Admin role grants nothing on a course with AuthZ on.
+        self.assertFalse(self.can_manage(authz_enabled=True, authz_allowed=False, legacy_admin=True))
+
+    def test_legacy_admin_role_decides_when_the_flag_is_off(self):
+        self.assertTrue(self.can_manage(authz_enabled=False, legacy_admin=True))
+        self.assertFalse(self.can_manage(authz_enabled=False, legacy_admin=False))
+        # An AuthZ permission grants nothing on a course with AuthZ off.
+        self.assertFalse(self.can_manage(authz_enabled=False, authz_allowed=True))
 
 
 class GlobalStaffCompatTests(SimpleTestCase):
@@ -201,18 +256,6 @@ class OtherPlatformAdaptersTests(SimpleTestCase):
         with patch.dict('sys.modules', {'organizations.api': organizations}):
             self.assertEqual(compat.get_active_organizations(), ['org'])
         organizations.get_organizations.assert_called_once_with()
-
-        user = object()
-        course_key = CourseLocator('Org', 'Course', 'Run')
-        role = Mock()
-        role.has_user.return_value = True
-        instructor_role = Mock(return_value=role)
-        roles = ModuleType(ROLES_MODULE)
-        roles.CourseInstructorRole = instructor_role
-        with patch.dict('sys.modules', {ROLES_MODULE: roles}):
-            self.assertTrue(compat.user_is_course_admin(user, course_key))
-        instructor_role.assert_called_once_with(course_key)
-        role.has_user.assert_called_once_with(user)
 
 
 class LazyPlatformImportTests(SimpleTestCase):

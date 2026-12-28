@@ -30,7 +30,7 @@ PRIVATE_KEY = '-----BEGIN PRIVATE KEY----- secret material'
 COMPAT_HELPERS = (
     'get_active_organizations',
     'user_is_global_staff',
-    'user_is_course_admin',
+    'user_can_manage_course_configurations',
     'get_studio_accessible_course_keys',
 )
 COPIED_RAW_CONTEXT_KEY = 'legacy-passport-context-key'
@@ -992,7 +992,7 @@ class ReusableUpdateTests(ReusableUpdateTestCase):
 
     def test_update_targeting_and_authorization_precedence(self):
         self.helpers['user_is_global_staff'].return_value = False
-        self.helpers['user_is_course_admin'].return_value = False
+        self.helpers['user_can_manage_course_configurations'].return_value = False
         self.helpers['get_studio_accessible_course_keys'].return_value = [COURSE_KEY]
         non_staff = actor()
 
@@ -1006,14 +1006,14 @@ class ReusableUpdateTests(ReusableUpdateTestCase):
             context_type='course', context_key=COURSE_KEY,
         )
         self.helpers['get_studio_accessible_course_keys'].return_value = [OTHER_COURSE_KEY]
-        self.helpers['user_is_course_admin'].reset_mock()
+        self.helpers['user_can_manage_course_configurations'].reset_mock()
         for config_id in (hidden.passport_id, uuid.uuid4(), 'not-a-uuid'):
             with self.subTest(config_id=config_id):
                 with self.assertRaises(ReusableConfigurationError) as raised:
                     update_reusable_configuration(non_staff, config_id, {'name': 'Changed'})
                 self.assertEqual(raised.exception.category, 'not_found')
         # An invisible or unknown id must not be probed through the manage check either.
-        self.helpers['user_is_course_admin'].assert_not_called()
+        self.helpers['user_can_manage_course_configurations'].assert_not_called()
         self.assertEqual(ReusableLtiConfiguration.objects.get(pk=self.lti13.pk).name, 'One Three')
 
         self.helpers['get_studio_accessible_course_keys'].return_value = [COURSE_KEY]
@@ -1217,7 +1217,7 @@ class ReusableUpdateTests(ReusableUpdateTestCase):
 
     def test_update_locks_the_visible_target(self):
         self.helpers['user_is_global_staff'].return_value = False
-        self.helpers['user_is_course_admin'].return_value = True
+        self.helpers['user_can_manage_course_configurations'].return_value = True
         self.helpers['get_studio_accessible_course_keys'].return_value = [COURSE_KEY]
         hidden = converted_row(
             name='Hidden', version=ReusableLtiConfiguration.LTI_1P1,

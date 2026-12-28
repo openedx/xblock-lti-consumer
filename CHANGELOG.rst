@@ -15,6 +15,12 @@ Please See the `releases tab <https://github.com/openedx/xblock-lti-consumer/rel
 
 Unreleased
 ----------
+* Check the ``courses.edit_course_content`` AuthZ permission to create, list, read and
+  update the reusable LTI configurations of a course that has
+  ``authz.enable_course_authoring`` on. Roles that exist only in AuthZ, such as
+  ``course_editor``, can now manage them, and ``course_staff`` can now create and update
+  them. Courses with the flag off keep the legacy checks: Admins manage the
+  configurations and Staff can only read them.
 * Security: deny the AGS endpoints with HTTP 403 when Assignment and Grades
   Services is disabled on the LTI configuration. A tool could still create line
   items and post scores, which reached the gradebook on a graded block.
