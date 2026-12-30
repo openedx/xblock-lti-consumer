@@ -14,7 +14,7 @@ class MyTestPipelineStep(PipelineStep):
     Test pipeline step.
     """
 
-    def run_filter(self, **kwargs):
+    def run_filter(self, *args, **kwargs):
         pass
 
 
