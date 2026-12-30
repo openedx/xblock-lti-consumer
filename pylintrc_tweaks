@@ -1,3 +1,4 @@
 [MESSAGES CONTROL]
 disable+=
     django-not-configured,
+    too-many-positional-arguments,
