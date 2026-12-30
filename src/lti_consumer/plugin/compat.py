@@ -266,31 +266,46 @@ def get_active_organizations():
     return get_organizations()
 
 
-def _user_can_edit_course_content(user, course_key, **legacy_fallback):
+def _user_can_edit_course_content(user, course_key, legacy_check):
     """
     Check ``courses.edit_course_content`` on a course, following its AuthZ course flag.
 
-    With ``authz.enable_course_authoring`` on, only the AuthZ permission counts. With it
-    off, the platform applies ``legacy_fallback`` instead.
+    ``legacy_check(user, course_key)`` decides instead when ``authz.enable_course_authoring``
+    is off for the course, or when the platform has no AuthZ course checks (Ulmo and older).
+
+    The flag is checked here because Verawood's ``user_has_course_permission`` has no
+    ``default_fallback``.
     """
     # pylint: disable=import-error,import-outside-toplevel
+    try:
+        from common.djangoapps.student.roles import enable_authz_course_authoring
+    except ImportError:
+        return legacy_check(user, course_key)
+
+    if not enable_authz_course_authoring(course_key):
+        return legacy_check(user, course_key)
+
+    # Imported outside the ``try``: with the flag on, a missing module must fail, not skip AuthZ.
     from openedx.core.djangoapps.authz.decorators import user_has_course_permission
-    from openedx_authz.authz import COURSES_EDIT_COURSE_CONTENT
-    return user_has_course_permission(user, COURSES_EDIT_COURSE_CONTENT.identifier, course_key, **legacy_fallback)
+    from openedx_authz.constants.permissions import COURSES_EDIT_COURSE_CONTENT
+    return user_has_course_permission(user, COURSES_EDIT_COURSE_CONTENT.identifier, course_key)
+
+
+def _user_is_course_admin(user, course_key):
+    """Check the platform's legacy course-team Admin/Instructor role for a course."""
+    # pylint: disable=import-error,import-outside-toplevel
+    from common.djangoapps.student.roles import CourseInstructorRole
+    return CourseInstructorRole(course_key).has_user(user)
 
 
 def user_can_manage_course_configurations(user, course_key):
     """
     Check whether ``user`` may create and update the reusable configurations of a course.
 
-    The legacy check is the course Admin/Instructor role. The platform's legacy WRITE
-    permission is not used because it would also let legacy course Staff manage them.
+    The legacy check is the course Admin/Instructor role, not Studio write access, which
+    would also let legacy course Staff manage them.
     """
-    # pylint: disable=import-error,import-outside-toplevel
-    from common.djangoapps.student.roles import CourseInstructorRole
-    return _user_can_edit_course_content(
-        user, course_key, default_fallback=CourseInstructorRole(course_key).has_user(user),
-    )
+    return _user_can_edit_course_content(user, course_key, legacy_check=_user_is_course_admin)
 
 
 def user_is_global_staff(user):
@@ -528,16 +543,16 @@ def get_studio_accessible_course_keys(user):
     results are candidates, not authorization decisions: CMS can fall back to
     listing every course, and it includes AuthZ courses the user can only view. Each
     key is re-checked for ``courses.edit_course_content``, or for legacy Studio read
-    access when AuthZ is off for the course.
+    access when AuthZ is off for the course or missing from the platform.
     """
     if not getattr(user, 'is_authenticated', False):
         return []
 
     # pylint: disable=import-error,import-outside-toplevel
     from ccx_keys.locator import CCXLocator
+    from common.djangoapps.student.auth import has_studio_read_access
     from django.http import HttpRequest
     from opaque_keys.edx.locator import CourseLocator
-    from openedx.core.djangoapps.authz.constants import LegacyAuthoringPermission
 
     request = HttpRequest()
     request.user = user
@@ -554,7 +569,7 @@ def get_studio_accessible_course_keys(user):
     return sorted(
         (
             course_key for course_key in course_keys
-            if _user_can_edit_course_content(user, course_key, legacy_permission=LegacyAuthoringPermission.READ)
+            if _user_can_edit_course_content(user, course_key, legacy_check=has_studio_read_access)
         ),
         key=str,
     )
