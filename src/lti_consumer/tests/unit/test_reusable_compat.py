@@ -282,13 +282,14 @@ class CatalogMetadataAdapterTests(SimpleTestCase):
         second = CourseLocator('Org', 'Other', 'Run')
         whitespace_display = CourseLocator('Org', 'WhitespaceDisplay', 'Run')
         no_display = CourseLocator('Org', 'NoDisplay', 'Run')
-        keys = {str(first), str(second), str(whitespace_display), str(no_display)}
+        keys = {str(first), 'not-a-course-key', str(second), str(whitespace_display), str(no_display)}
         model = Mock(name='CourseOverview')
         module = ModuleType(COURSE_OVERVIEWS_MODULE)
         module.CourseOverview = model
         with patch.dict('sys.modules', {COURSE_OVERVIEWS_MODULE: module}):
             self.assertEqual(compat.get_course_display_names(set()), {})
             self.assertEqual(compat.get_course_display_names([]), {})
+            self.assertEqual(compat.get_course_display_names(['not-a-course-key', 'bad-key']), {})
             model.get_all_courses.assert_not_called()
             model.get_all_courses.return_value = [
                 SimpleNamespace(id=first, display_name='  Active course  '),
@@ -300,7 +301,9 @@ class CatalogMetadataAdapterTests(SimpleTestCase):
             ]
             names = compat.get_course_display_names(keys)
 
-        model.get_all_courses.assert_called_once_with(course_keys=keys)
+        model.get_all_courses.assert_called_once_with(
+            course_keys={first, second, whitespace_display, no_display},
+        )
         self.assertEqual(names, {
             str(first): '  Active course  ',
             str(second): ' Fallback course ',

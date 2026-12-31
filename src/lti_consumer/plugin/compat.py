@@ -7,6 +7,7 @@ from typing import Callable
 from django.conf import settings
 from django.core.exceptions import ValidationError
 from django.forms import ModelForm
+from opaque_keys import InvalidKeyError
 from opaque_keys.edx.keys import CourseKey, UsageKey
 
 from lti_consumer.exceptions import LtiError
@@ -549,14 +550,21 @@ def get_course_display_names(course_keys):
 
     Callers pass only keys from a permission-filtered catalog or visible rows, so
     this one batch query never widens scope metadata beyond what the actor may see.
+    Malformed stored keys are skipped; parsed keys avoid reparsing in the query.
     """
-    if not course_keys:
+    parsed_keys = set()
+    for course_key in course_keys or ():
+        try:
+            parsed_keys.add(CourseKey.from_string(course_key))
+        except InvalidKeyError:
+            continue
+    if not parsed_keys:
         return {}
     # pylint: disable=import-error,import-outside-toplevel
     from openedx.core.djangoapps.content.course_overviews.models import CourseOverview
 
     names = {}
-    for course in CourseOverview.get_all_courses(course_keys=course_keys):
+    for course in CourseOverview.get_all_courses(course_keys=parsed_keys):
         course_key = str(course.id)
         names[course_key] = _course_display_name(course, course_key)
     return names
