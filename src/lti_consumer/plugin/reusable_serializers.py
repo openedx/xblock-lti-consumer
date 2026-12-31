@@ -278,6 +278,8 @@ class ReusableListSerializer(serializers.Serializer):
     # The wire keeps its own name; identity is stored as passport_id.
     config_id = serializers.UUIDField(source='passport_id', read_only=True)
     name = serializers.CharField(read_only=True)
+    description = serializers.CharField(read_only=True)
+    is_active = serializers.BooleanField(read_only=True)
     version = serializers.CharField(read_only=True)
     created_at = serializers.DateTimeField(read_only=True)
     updated_at = serializers.DateTimeField(read_only=True)
@@ -295,12 +297,22 @@ class ReusableListSerializer(serializers.Serializer):
         """Render only an assigned context: site carries no key and a converted row's raw key stays hidden."""
         if obj.context_type is None:
             return None
-        if obj.context_type == 'site':
-            return {'type': 'site'}
         context = {'type': obj.context_type}
-        if obj.context_key:
+        if obj.context_type != 'site' and obj.context_key:
             context['key'] = obj.context_key
+        name = self._context_name(obj)
+        if name:
+            context['name'] = name
         return context
+
+    def _context_name(self, obj):
+        """Return batch-resolved display metadata for this context, when supplied."""
+        context_names = self.context.get('context_names') or {}
+        name = context_names.get((obj.context_type, obj.context_key or ''))
+        if not isinstance(name, str):
+            return None
+        name = name.strip()
+        return name or None
 
     def get_can_manage(self, obj):
         value = self.context.get('can_manage', False)
@@ -310,7 +322,6 @@ class ReusableListSerializer(serializers.Serializer):
 class ReusableDetailSerializer(ReusableListSerializer):
     """Allowlisted editable metadata; credentials and tool/platform key text are excluded."""
 
-    description = serializers.CharField(read_only=True)
     launch_url = serializers.SerializerMethodField()
     oidc_url = serializers.SerializerMethodField()
     redirect_uris = serializers.SerializerMethodField()

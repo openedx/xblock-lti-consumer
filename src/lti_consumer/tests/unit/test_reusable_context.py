@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.db import connection
-from django.test import SimpleTestCase, TestCase
+from django.test import SimpleTestCase, TestCase, override_settings
 from django.test.utils import CaptureQueriesContext
 from django.utils.translation import gettext_lazy
 from opaque_keys.edx.keys import CourseKey
@@ -26,10 +26,15 @@ CCX_KEY = 'ccx-v1:Org+Course+Run+ccx@1'
 REGISTRY_PATCH = 'lti_consumer.plugin.compat.get_active_organizations'
 COURSE_ACCESS_PATCH = 'lti_consumer.plugin.compat.get_studio_accessible_course_keys'
 COURSE_MANAGE_PATCH = 'lti_consumer.plugin.compat.user_can_manage_course_configurations'
+COURSE_NAMES_PATCH = 'lti_consumer.plugin.compat.get_course_display_names'
+ORGANIZATION_NAMES_PATCH = 'lti_consumer.plugin.compat.get_organization_display_names'
 GLOBAL_STAFF_PATCH = 'lti_consumer.plugin.compat.user_is_global_staff'
 
 #: Every platform fact the policy may read; an ineligible actor must reach none of them.
-PLATFORM_PATCHES = (GLOBAL_STAFF_PATCH, REGISTRY_PATCH, COURSE_MANAGE_PATCH, COURSE_ACCESS_PATCH)
+PLATFORM_PATCHES = (
+    GLOBAL_STAFF_PATCH, REGISTRY_PATCH, COURSE_MANAGE_PATCH, COURSE_ACCESS_PATCH,
+    COURSE_NAMES_PATCH, ORGANIZATION_NAMES_PATCH,
+)
 INELIGIBLE_MESSAGE = 'must not be read for an ineligible actor'
 
 
@@ -434,6 +439,7 @@ class CreationContextPolicyVisibilityTests(GlobalStaffPatchMixin, TestCase):
     """Query-backed visibility: exact course, matching organization, site and denial."""
 
     def make_configuration(self, name, context_type='course', context_key=COURSE_KEY, version='lti_1p1'):
+        """Create one configuration row directly for visibility tests."""
         return ReusableLtiConfiguration.objects.create(
             name=name,
             version=version,
@@ -531,6 +537,56 @@ class CreationContextPolicyVisibilityTests(GlobalStaffPatchMixin, TestCase):
         self.assertEqual(self.visible_names(self.policy_with_courses(['not-a-course'])), set())
 
 
+class ContextDisplayNameTests(NoPlatformFactsMixin, SimpleTestCase):
+    """Display names batch trusted metadata only for the already-visible scope keys."""
+
+    def test_visible_context_names_batch_course_and_org_metadata(self):
+        rows = [
+            SimpleNamespace(context_type='course', context_key=COURSE_KEY),
+            SimpleNamespace(context_type='course', context_key=OTHER_KEY),
+            SimpleNamespace(context_type='organization', context_key='org'),
+            SimpleNamespace(context_type='organization', context_key='SomeOrg'),
+            SimpleNamespace(context_type='organization', context_key='missingorg'),
+            SimpleNamespace(context_type='site', context_key=''),
+            SimpleNamespace(context_type=None, context_key=COURSE_KEY),
+        ]
+        course_names = {COURSE_KEY: ' Visible course '}
+        organization_names = {
+            'org': ' Organization One ',
+            'someorg': ' Organization Two ',
+        }
+        with patch(REGISTRY_PATCH) as registry, \
+                patch(COURSE_NAMES_PATCH, return_value=course_names) as get_names, \
+                patch(ORGANIZATION_NAMES_PATCH, return_value=organization_names) as get_org_names:
+            names = CreationContextPolicy(actor(is_staff=True)).context_display_names(rows)
+
+        get_names.assert_called_once_with({COURSE_KEY, OTHER_KEY})
+        get_org_names.assert_called_once_with({'org', 'someorg', 'missingorg'})
+        registry.assert_not_called()
+        self.assertEqual(names, {
+            ('course', COURSE_KEY): ' Visible course ',
+            ('organization', 'org'): ' Organization One ',
+            ('organization', 'SomeOrg'): ' Organization Two ',
+            ('site', ''): 'Your platform name here',
+        })
+
+    def test_site_context_names_omit_missing_and_convert_lazy_setting(self):
+        cases = (
+            ('   ', {('site', ''): '   '}),
+            (None, {}),
+            (gettext_lazy('Lazy site'), {('site', ''): 'Lazy site'}),
+        )
+        for platform_name, expected in cases:
+            with self.subTest(platform_name=platform_name), override_settings(PLATFORM_NAME=platform_name), \
+                    self.no_platform_facts():
+                names = CreationContextPolicy(actor(is_staff=True)).context_display_names([
+                    SimpleNamespace(context_type='site', context_key=''),
+                ])
+                self.assertEqual(names, expected)
+                for name in names.values():
+                    self.assertIsInstance(name, str)
+
+
 class IneligibleActorVisibilityTests(NoPlatformFactsMixin, GlobalStaffPatchMixin, TestCase):
     """An ineligible actor lists nothing, before any platform or course-key read."""
 
@@ -553,9 +609,12 @@ class IneligibleActorVisibilityTests(NoPlatformFactsMixin, GlobalStaffPatchMixin
 
     def test_ineligible_actors_list_nothing_before_any_platform_read(self):
         self.make_every_context()
+        rows = list(ReusableLtiConfiguration.objects.all())
         filters = (None, COURSE_KEY, OTHER_KEY, CCX_KEY, 'not-a-course', CourseKey.from_string(COURSE_KEY))
         for label, user in denied_actors():
             for course_key in filters:
                 with self.subTest(actor=label, course_key=course_key), self.no_platform_facts():
                     queryset = CreationContextPolicy(user).visible_configurations(course_key=course_key)
                     self.assertEqual(queryset.count(), 0)
+            with self.subTest(actor=label, call='context_names'), self.no_platform_facts():
+                self.assertEqual(CreationContextPolicy(user).context_display_names(rows), {})

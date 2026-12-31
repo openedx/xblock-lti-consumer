@@ -8,6 +8,8 @@ allowlists stay in the serializer suite; these journeys keep the HTTP status,
 disclosure, ordering, pagination, CSRF, method and rollback contract.
 """
 import uuid
+from datetime import timedelta
+from types import SimpleNamespace
 from unittest.mock import patch
 
 from django.conf import settings
@@ -15,14 +17,21 @@ from django.contrib.auth import get_user_model
 from django.db import IntegrityError
 from django.test import SimpleTestCase, TestCase, TransactionTestCase, override_settings
 from django.urls import Resolver404, resolve, reverse
+from django.utils import timezone
 from rest_framework.test import APIClient
 
 from lti_consumer.apps import LTIConsumerApp
 from lti_consumer.models import ReusableLtiConfiguration
+from lti_consumer.plugin.reusable_views import (
+    ReusableConfigurationFilterSet,
+    ReusableConfigurationViewSet,
+    ReusableOrderingFilter,
+)
 from lti_consumer.reusable import create_reusable_configuration
 
 COURSE_KEY = 'course-v1:Org+Course+Run'
 OTHER_COURSE_KEY = 'course-v1:Other+Course+Run'
+OTHER_RUN_KEY = 'course-v1:Org+Course+OtherRun'
 CMS_URLCONF = 'lti_consumer.tests.unit.plugin.urls_cms'
 LMS_URLCONF = 'lti_consumer.tests.unit.plugin.urls_lms'
 LIST_PATH = '/api/lti_consumer/v1/configurations/'
@@ -43,11 +52,14 @@ COMPAT_HELPERS = (
     'user_is_global_staff',
     'user_can_manage_course_configurations',
     'get_studio_accessible_course_keys',
+    'get_course_display_names',
+    'get_course_keys_for_org',
+    'get_organization_display_names',
 )
 
 LIST_FIELDS = frozenset({
-    'config_id', 'name', 'version', 'context', 'created_at', 'updated_at', 'can_manage',
-    'deep_linking_enabled', 'ags_mode', 'nrps_enabled',
+    'config_id', 'name', 'description', 'is_active', 'version', 'context', 'created_at', 'updated_at',
+    'can_manage', 'deep_linking_enabled', 'ags_mode', 'nrps_enabled',
 })
 PRIVACY_FIELDS = frozenset({
     'share_username', 'share_full_name', 'share_email', 'data_sharing_notice', 'require_user_confirmation',
@@ -58,7 +70,7 @@ DEFAULT_FIELDS = frozenset({
     'custom_parameters', 'hide_external_tool',
 })
 DETAIL_FIELDS = LIST_FIELDS | DEFAULT_FIELDS | frozenset({
-    'privacy', 'description', 'launch_url', 'oidc_url', 'redirect_uris', 'tool_key_mode',
+    'privacy', 'launch_url', 'oidc_url', 'redirect_uris', 'tool_key_mode',
     'tool_key_configured', 'client_id', 'deployment_id', 'deep_linking_launch_url',
 })
 AUTHORED_DEFAULTS = {
@@ -118,6 +130,25 @@ def lti13_payload(context=None, **overrides):
     return payload
 
 
+def configuration_row(
+    name,
+    context_type='course',
+    context_key=COURSE_KEY,
+    description='',
+    is_active=True,
+):
+    """Insert one catalog row directly; list journeys need no service write."""
+    return ReusableLtiConfiguration.objects.create(
+        name=name,
+        description=description,
+        is_active=is_active,
+        version='lti_1p1',
+        context_type=context_type,
+        context_key=context_key,
+        lti_1p1_launch_url=LTI11_LAUNCH_URL,
+    )
+
+
 def converted_row(**overrides):
     """Create an unassigned row with a stored raw context key and an optional version.
 
@@ -170,7 +201,45 @@ class PlatformBoundaryMixin:
         self.platform['user_can_manage_course_configurations'].side_effect = self._can_manage_course
         self.platform['get_studio_accessible_course_keys'].side_effect = self._accessible_course_keys
         self.platform['get_active_organizations'].return_value = [{'short_name': 'SomeOrg'}]
+        self.course_display_names = {}
+        self.platform['get_course_display_names'].side_effect = self._course_display_names_for_keys
+        self.org_course_keys = {}
+        self.platform['get_course_keys_for_org'].side_effect = self._course_keys_for_org
+        self.organization_display_names = {}
+        self.platform['get_organization_display_names'].side_effect = self._organization_names_for_keys
         self.client = APIClient()
+
+    def _course_display_names_for_keys(self, course_keys):
+        """Return configured display names for the keys the endpoint is allowed to enrich."""
+        return {
+            str(course_key): self.course_display_names[str(course_key)]
+            for course_key in course_keys
+            if str(course_key) in self.course_display_names
+        }
+
+    def stub_course_display_name(self, course_key, display_name):
+        """Register one course display-name stub used by context-name tests."""
+        self.course_display_names[str(course_key)] = display_name
+
+    def _course_keys_for_org(self, org):
+        """Return configured overview course keys for an organization."""
+        return self.org_course_keys.get(org.lower(), [])
+
+    def stub_org_courses(self, org, *course_keys):
+        """Register CourseOverview ids belonging to one organization."""
+        self.org_course_keys[org.lower()] = list(course_keys)
+
+    def _organization_names_for_keys(self, organization_keys):
+        """Return configured organization display names for requested normalized keys."""
+        return {
+            key: self.organization_display_names[key]
+            for key in organization_keys
+            if key in self.organization_display_names
+        }
+
+    def stub_organization_display_name(self, short_name, name):
+        """Register one untrimmed organization display name."""
+        self.organization_display_names[short_name.lower()] = name
 
     def _can_manage_course(self, user, course_key):
         """Return whether this actor is a course manager of the journey course."""
@@ -268,6 +337,7 @@ class CreateJourneyTests(ReusableApiTestCase):
     """Create journeys: one-time credentials, rendered metadata and refusals."""
 
     def test_lti_1p1_create_discloses_credentials_once(self):
+        self.stub_course_display_name(COURSE_KEY, 'Created course')
         self.login(self.manager)
         response = self.client.post(LIST_PATH, lti11_payload(
             name='  Created tool  ',
@@ -285,6 +355,9 @@ class CreateJourneyTests(ReusableApiTestCase):
         self.assertTrue(credentials['client_key'] and credentials['client_secret'])
         self.assertEqual(body['name'], 'Created tool')
         self.assertEqual(body['context'], {'type': 'course', 'key': COURSE_KEY})
+        self.platform['get_course_display_names'].assert_not_called()
+        self.assertEqual(body['description'], '')
+        self.assertTrue(body['is_active'])
         self.assertEqual(body['launch_url'], LTI11_LAUNCH_URL)
         self.assertTrue(body['can_manage'])
         self.assertEqual(body['privacy'], AUTHORED_PRIVACY)
@@ -310,11 +383,17 @@ class CreateJourneyTests(ReusableApiTestCase):
 
         detail = self.client.get(self.detail_path(configuration))
         self.assertEqual(detail.status_code, 200, detail.content)
+        self.assertEqual(detail.json()['context'], {
+            'type': 'course', 'key': COURSE_KEY, 'name': 'Created course',
+        })
+        self.platform['get_course_display_names'].assert_called_once_with({COURSE_KEY})
         self.assertNotIn('one_time_credentials', detail.json())
         self.assert_secrets_absent(detail, credentials['client_key'], credentials['client_secret'])
 
         updated = self.client.patch(self.detail_path(configuration), {'name': 'Renamed'}, format='json')
         self.assertEqual(updated.status_code, 200, updated.content)
+        self.assertEqual(updated.json()['context'], {'type': 'course', 'key': COURSE_KEY})
+        self.platform['get_course_display_names'].assert_called_once_with({COURSE_KEY})
         self.assertNotIn('one_time_credentials', updated.json())
         self.assert_secrets_absent(updated, credentials['client_key'], credentials['client_secret'])
 
@@ -377,43 +456,78 @@ class CreateJourneyTests(ReusableApiTestCase):
 
 
 class ListJourneyTests(ReusableApiTestCase):
-    """List journeys: allowlisted rows, scope, pagination and filters."""
+    """List journeys: allowlisted rows, scope, pagination, ordering and filters."""
 
-    def test_list_rows_are_allowlisted_and_limited_to_visible_contexts(self):
-        course_row = self.create_configuration(name='Course tool')
-        hidden_row = self.create_configuration(
-            name='Hidden tool', context={'type': 'course', 'key': OTHER_COURSE_KEY},
+    @override_settings(PLATFORM_NAME='  Platform Name  ')
+    def test_list_rows_are_allowlisted_and_expose_context_metadata(self):
+        self.stub_course_display_name(COURSE_KEY, '  Visible course name  ')
+        self.stub_course_display_name(OTHER_COURSE_KEY, ' Hidden course name ')
+        self.stub_organization_display_name('Org', ' Organization One ')
+        self.stub_organization_display_name('Other', ' Other Organization ')
+        course_app = configuration_row(
+            'Course app', description='Course description', is_active=False,
         )
-        organization_row = self.create_configuration(
-            name='Org tool', context={'type': 'organization', 'key': 'SomeOrg'},
+        org_app = configuration_row(
+            'Org app', context_type='organization', context_key='org',
+            description='Org description',
         )
-        site_row = self.create_configuration(name='Site tool', context={'type': 'site'})
-        lti13_row = self.create_configuration(name='Tool 1.3', version='lti_1p3')
+        site_app = configuration_row('Site app', context_type='site', context_key='')
+        hidden_course = configuration_row('Hidden course app', context_key=OTHER_COURSE_KEY)
+        hidden_org = configuration_row('Hidden org app', context_type='organization', context_key='other')
         self.login(self.viewer)
 
         response = self.client.get(LIST_PATH)
-
         self.assertEqual(response.status_code, 200, response.content)
         self.assert_cache_no_store(response)
         body = response.json()
         self.assertEqual(
-            set(body), {'count', 'next', 'previous', 'num_pages', 'current_page', 'start', 'results'},
+            set(body),
+            {'count', 'next', 'previous', 'num_pages', 'current_page', 'start', 'results'},
         )
         self.assertEqual(body['count'], 3)
-        self.assertEqual([row['name'] for row in body['results']], ['Course tool', 'Site tool', 'Tool 1.3'])
         self.assertEqual(
             {row['config_id'] for row in body['results']},
-            {str(course_row.passport_id), str(site_row.passport_id), str(lti13_row.passport_id)},
+            {str(course_app.passport_id), str(org_app.passport_id), str(site_app.passport_id)},
         )
-        for row in body['results']:
+        rows = {row['name']: row for row in body['results']}
+        self.assertEqual(set(rows), {'Course app', 'Org app', 'Site app'})
+        for row in rows.values():
             self.assertEqual(set(row), LIST_FIELDS)
             self.assertFalse(row['can_manage'])
-        contexts = {row['name']: row['context'] for row in body['results']}
-        self.assertEqual(contexts['Course tool'], {'type': 'course', 'key': COURSE_KEY})
-        self.assertEqual(contexts['Site tool'], {'type': 'site'})
+        self.assertEqual(rows['Course app']['description'], 'Course description')
+        self.assertFalse(rows['Course app']['is_active'])
+        self.assertEqual(rows['Course app']['context'], {
+            'type': 'course', 'key': COURSE_KEY, 'name': 'Visible course name',
+        })
+        self.assertEqual(rows['Org app']['description'], 'Org description')
+        self.assertTrue(rows['Org app']['is_active'])
+        self.assertEqual(rows['Org app']['context'], {
+            'type': 'organization', 'key': 'org', 'name': 'Organization One',
+        })
+        self.assertEqual(rows['Site app']['context'], {
+            'type': 'site', 'name': settings.PLATFORM_NAME.strip(),
+        })
+        for hidden in (hidden_course, hidden_org):
+            self.assertNotIn(str(hidden.passport_id), response.content.decode())
+        self.assertNotIn('Hidden course name', response.content.decode())
+        self.assertNotIn('Other Organization', response.content.decode())
         self.assert_secrets_absent(response, STORED_CLIENT_KEY, STORED_CLIENT_SECRET)
-        self.assertNotIn(str(hidden_row.passport_id), response.content.decode())
-        self.assertNotIn(str(organization_row.passport_id), response.content.decode())
+        self.platform['get_course_display_names'].assert_called_once_with({COURSE_KEY})
+        self.platform['get_organization_display_names'].assert_called_once_with({'org'})
+        self.platform['get_active_organizations'].assert_not_called()
+
+        detail = self.client.get(self.detail_path(course_app))
+        self.assertEqual(detail.status_code, 200, detail.content)
+        self.assertEqual(detail.json()['description'], 'Course description')
+        self.assertFalse(detail.json()['is_active'])
+        self.assertEqual(detail.json()['context']['name'], 'Visible course name')
+
+        with override_settings(PLATFORM_NAME='   '):
+            blank_site = self.client.get(LIST_PATH).json()
+        self.assertEqual(
+            next(row['context'] for row in blank_site['results'] if row['name'] == 'Site app'),
+            {'type': 'site'},
+        )
 
     def test_list_pagination_bounds_page_size_cap_and_page_errors(self):
         self.bulk_course_configurations(105)
@@ -460,106 +574,248 @@ class ListJourneyTests(ReusableApiTestCase):
         self.assertEqual(past_end.status_code, 404, past_end.content)
         self.assert_cache_no_store(past_end)
 
-    def test_list_orders_by_name_then_primary_key(self):
-        first = ReusableLtiConfiguration.objects.create(
-            name='Twin', version='lti_1p1', context_type='course', context_key=COURSE_KEY,
-            lti_1p1_launch_url=LTI11_LAUNCH_URL,
-        )
-        second = ReusableLtiConfiguration.objects.create(
-            name='Twin', version='lti_1p1', context_type='course', context_key=COURSE_KEY,
-            lti_1p1_launch_url=LTI11_LAUNCH_URL,
-        )
-        self.bulk_course_configurations(1, name_format='Aaa first')
+    def test_list_ordering_breaks_ties_by_primary_key_across_pages(self):
+        tied_rows = [configuration_row(name='Twin') for _ in range(4)]
+        first = configuration_row(name='Aaa first')
+        timestamp = timezone.now() - timedelta(days=1)
+        ReusableLtiConfiguration.objects.filter(
+            pk__in=[first.pk] + [row.pk for row in tied_rows],
+        ).update(created_at=timestamp, updated_at=timestamp)
         self.login(self.staff)
 
-        results = self.client.get(LIST_PATH).json()['results']
+        ordering_filter = ReusableOrderingFilter()
+        view = ReusableConfigurationViewSet()
+        queryset = ReusableLtiConfiguration.objects.none()
+        for ordering in ('-name', '-created_at', '-updated_at'):
+            with self.subTest(ordering=ordering):
+                request = SimpleNamespace(query_params={'ordering': ordering})
+                self.assertEqual(
+                    list(ordering_filter.get_ordering(request, queryset, view)),
+                    [ordering, 'pk'],
+                )
 
-        self.assertEqual([row['name'] for row in results], ['Aaa first', 'Twin', 'Twin'])
+        results = self.client.get(LIST_PATH).json()['results']
+        self.assertEqual([row['name'] for row in results], ['Aaa first'] + ['Twin'] * 4)
         self.assertEqual(
             [row['config_id'] for row in results[1:]],
-            [str(first.passport_id), str(second.passport_id)],
+            [str(row.passport_id) for row in tied_rows],
         )
-
         reversed_results = self.client.get(LIST_PATH, {'ordering': '-name'}).json()['results']
-        self.assertEqual([row['name'] for row in reversed_results], ['Twin', 'Twin', 'Aaa first'])
-        # A requested ordering replaces the default, so the tied names carry no pk guarantee.
+        self.assertEqual([row['name'] for row in reversed_results], ['Twin'] * 4 + ['Aaa first'])
         self.assertEqual(
-            {row['config_id'] for row in reversed_results[:2]},
-            {str(first.passport_id), str(second.passport_id)},
+            [row['config_id'] for row in reversed_results[:4]],
+            [str(row.passport_id) for row in tied_rows],
         )
-
-        # An unknown ordering member is dropped rather than refused, so the default holds.
         ignored = self.client.get(LIST_PATH, {'ordering': 'not_a_model_field'}).json()['results']
-        self.assertEqual([row['name'] for row in ignored], ['Aaa first', 'Twin', 'Twin'])
+        self.assertEqual([row['name'] for row in ignored], ['Aaa first'] + ['Twin'] * 4)
 
-    def test_list_filters_unknown_queries_and_invalid_keys(self):
-        self.create_configuration(name='Alpha tool')
-        self.create_configuration(
-            name='Beta tool', version='lti_1p3', context={'type': 'course', 'key': COURSE_KEY},
-        )
-        self.create_configuration(name='Org tool', context={'type': 'organization', 'key': 'SomeOrg'})
-        self.create_configuration(name='Site tool', context={'type': 'site'})
+        for field in ('created_at', 'updated_at'):
+            with self.subTest(field=field):
+                seen = []
+                for page in (1, 2, 3):
+                    body = self.client.get(
+                        LIST_PATH,
+                        {'ordering': f'-{field}', 'page_size': 2, 'page': page},
+                    ).json()
+                    seen.extend(row['config_id'] for row in body['results'])
+                ordered_rows = sorted([first, *tied_rows], key=lambda row: row.pk)
+                self.assertEqual(seen, [str(row.passport_id) for row in ordered_rows])
+
+    def test_list_filters_search_status_and_error_paths(self):
+        configuration_row('Alpha app', description='beta description')
+        beta = configuration_row('Beta app', description='alpha body', is_active=False)
+        configuration_row('Gamma app', description='unrelated')
+        configuration_row('Org app', context_type='organization', context_key='SomeOrg')
+        configuration_row('Site app', context_type='site', context_key='')
+        ReusableLtiConfiguration.objects.filter(pk=beta.pk).update(version='lti_1p3')
         self.login(self.staff)
 
         everything = self.client.get(LIST_PATH).json()
-        self.assertEqual(everything['count'], 4)
-        self.assertTrue(everything['results'])
+        self.assertEqual(everything['count'], 5)
         self.assertTrue(all(row['can_manage'] is True for row in everything['results']))
-        ignored = self.client.get(LIST_PATH, {'nonsense': 'ignored'}).json()
-        self.assertEqual(ignored['count'], everything['count'])
-
-        by_course = self.client.get(LIST_PATH, {'course_key': COURSE_KEY})
-        self.assertEqual(by_course.status_code, 200, by_course.content)
-        self.assert_cache_no_store(by_course)
-        self.assertEqual(
-            {row['name'] for row in by_course.json()['results']},
-            {'Alpha tool', 'Beta tool', 'Site tool'},
+        filter_cases = (
+            ('ignored unknown', {'nonsense': 'ignored'}, 5, None),
+            ('context_type', {'context_type': 'organization'}, 1, {'Org app'}),
+            ('search name', {'search': 'alpha'}, 2, {'Alpha app', 'Beta app'}),
+            ('search description', {'search': 'BETA'}, 2, {'Alpha app', 'Beta app'}),
+            ('version', {'version': 'lti_1p3'}, 1, {'Beta app'}),
+            ('unknown version', {'version': 'lti_9p9'}, 0, set()),
+            ('course applicability', {'course_key': COURSE_KEY}, 4, {
+                'Alpha app', 'Beta app', 'Gamma app', 'Site app',
+            }),
+            ('active status', {'status': 'active'}, 4, {
+                'Alpha app', 'Gamma app', 'Org app', 'Site app',
+            }),
+            ('inactive status', {'status': 'inactive'}, 1, {'Beta app'}),
+            ('combined filters', {'search': 'alpha', 'status': 'inactive'}, 1, {'Beta app'}),
+            ('blank search', {'search': ''}, 5, None),
+            ('blank version', {'version': ''}, 5, None),
+            ('blank status', {'status': ''}, 5, None),
         )
+        for label, params, expected_count, expected_names in filter_cases:
+            with self.subTest(label=label):
+                response = self.client.get(LIST_PATH, params)
+                self.assertEqual(response.status_code, 200, response.content)
+                body = response.json()
+                self.assertEqual(body['count'], expected_count)
+                if expected_names is not None:
+                    self.assertEqual({row['name'] for row in body['results']}, expected_names)
+        paged = self.client.get(LIST_PATH, {'status': 'active', 'page_size': 2}).json()
+        self.assertEqual((paged['count'], paged['num_pages'], len(paged['results'])), (4, 2, 2))
+        self.assertTrue(all(row['is_active'] for row in paged['results']))
 
-        by_type = self.client.get(LIST_PATH, {'context_type': 'organization'})
-        self.assertEqual([row['name'] for row in by_type.json()['results']], ['Org tool'])
-
-        by_search = self.client.get(LIST_PATH, {'search': 'alpha'})
-        self.assertEqual([row['name'] for row in by_search.json()['results']], ['Alpha tool'])
-
-        by_version = self.client.get(LIST_PATH, {'version': 'lti_1p3'})
-        self.assertEqual([row['name'] for row in by_version.json()['results']], ['Beta tool'])
-
-        # A version is a plain literal filter: an unknown or blank one is not a 400.
-        unknown_version = self.client.get(LIST_PATH, {'version': 'lti_9p9'})
-        self.assertEqual(unknown_version.status_code, 200, unknown_version.content)
-        self.assertEqual(unknown_version.json()['count'], 0)
-
-        for parameter in ('version', 'search'):
-            blank = self.client.get(LIST_PATH, {parameter: ''})
-            self.assertEqual(blank.status_code, 200, blank.content)
-            self.assertEqual(blank.json()['count'], everything['count'], parameter)
-
-        bad_course_key = self.client.get(LIST_PATH, {'course_key': 'not-a-course-key'})
-        self.assert_field_error(bad_course_key, 'course_key')
-        self.assert_cache_no_store(bad_course_key)
-
-        bad_context_type = self.client.get(LIST_PATH, {'context_type': 'planet'})
-        self.assert_field_error(bad_context_type, 'context_type')
-        self.assert_cache_no_store(bad_context_type)
-
-        blank_context_type = self.client.get(LIST_PATH, {'context_type': ''})
-        self.assert_field_error(blank_context_type, 'context_type')
-        self.assert_cache_no_store(blank_context_type)
-
-        # context_type keeps its pre-router precedence over a bad course_key.
-        both_invalid = self.client.get(
-            LIST_PATH, {'context_type': 'planet', 'course_key': 'not-a-course-key'},
+        invalid_cases = (
+            ({'course_key': 'not-a-course-key'}, 'course_key'),
+            ({'context_type': 'planet'}, 'context_type'),
+            ({'context_type': ''}, 'context_type'),
+            ({'context_type': 'planet', 'course_key': 'not-a-course-key'}, 'context_type'),
+            ({'status': 'archived'}, 'status'),
+            ({'status': '   '}, 'status'),
         )
-        self.assert_field_error(both_invalid, 'context_type')
-        self.assertEqual(set(both_invalid.json()), {'context_type'})
-        self.assert_cache_no_store(both_invalid)
+        for params, field in invalid_cases:
+            with self.subTest(invalid=params):
+                response = self.client.get(LIST_PATH, params)
+                self.assert_field_error(response, field)
+                self.assert_cache_no_store(response)
+                if field == 'context_type' and 'course_key' in params:
+                    self.assertEqual(set(response.json()), {'context_type'})
 
         self.login(self.viewer)
         self.accessible_keys[self.viewer.username] = []
         lost_access = self.client.get(LIST_PATH)
         self.assertEqual(lost_access.status_code, 200, lost_access.content)
         self.assertEqual(lost_access.json()['count'], 0)
+
+    def test_org_filter_scope_intersection_and_validation(self):
+        configuration_row('Selected run')
+        configuration_row('Same org other run', context_key=OTHER_RUN_KEY)
+        configuration_row('Other org run', context_key=OTHER_COURSE_KEY)
+        configuration_row('Org app', context_type='organization', context_key='org')
+        configuration_row('Other org app', context_type='organization', context_key='other')
+        configuration_row('Empty org app', context_type='organization', context_key='emptyorg')
+        configuration_row('Site app', context_type='site', context_key='')
+        converted_row(name='Unassigned tool')
+        self.stub_org_courses('Org', COURSE_KEY, OTHER_RUN_KEY)
+        self.stub_org_courses('Other', OTHER_COURSE_KEY)
+        self.login(self.staff)
+
+        everything = self.client.get(LIST_PATH).json()
+        self.assertEqual(everything['count'], 8)
+        cases = (
+            ({'course_key': COURSE_KEY}, {'Selected run', 'Org app', 'Site app'}),
+            ({'org': 'Org'}, {'Selected run', 'Same org other run', 'Org app'}),
+            ({'org': 'org'}, {'Selected run', 'Same org other run', 'Org app'}),
+            ({'org': 'ORG'}, {'Selected run', 'Same org other run', 'Org app'}),
+            ({'course_key': COURSE_KEY, 'org': 'Org'}, {'Selected run', 'Org app'}),
+            ({'context_type': 'course'}, {'Selected run', 'Same org other run', 'Other org run'}),
+            ({'context_type': 'course', 'org': 'Org'}, {'Selected run', 'Same org other run'}),
+            ({'context_type': 'organization', 'org': 'Org'}, {'Org app'}),
+            ({'org': 'EmptyOrg'}, {'Empty org app'}),
+        )
+        for params, expected in cases:
+            with self.subTest(params=params):
+                body = self.client.get(LIST_PATH, params).json()
+                self.assertEqual({row['name'] for row in body['results']}, expected)
+        self.assertEqual(
+            self.client.get(LIST_PATH, {'context_type': 'site', 'org': 'Org'}).json()['count'],
+            0,
+        )
+
+        self.platform['get_course_keys_for_org'].reset_mock()
+        for value in ('', '   '):
+            with self.subTest(empty_org=value):
+                response = self.client.get(LIST_PATH, {'org': value})
+                self.assertEqual(response.status_code, 200, response.content)
+                self.assertEqual(response.json()['count'], everything['count'])
+        too_long = self.client.get(LIST_PATH, {'org': 'x' * 256})
+        self.assert_field_error(too_long, 'org')
+        self.assert_cache_no_store(too_long)
+        self.platform['get_course_keys_for_org'].assert_not_called()
+        unknown = self.client.get(LIST_PATH, {'org': 'Unknown'})
+        self.assertEqual(unknown.status_code, 200, unknown.content)
+        self.assertEqual(unknown.json()['count'], 0)
+        self.platform['get_course_keys_for_org'].assert_called_once_with('Unknown')
+
+        self.login(self.viewer)
+        viewer_cases = (
+            ({}, {'Selected run', 'Org app', 'Site app'}),
+            ({'course_key': COURSE_KEY}, {'Selected run', 'Org app', 'Site app'}),
+            ({'org': 'Org'}, {'Selected run', 'Org app'}),
+        )
+        for params, expected in viewer_cases:
+            with self.subTest(viewer_params=params):
+                body = self.client.get(LIST_PATH, params).json()
+                self.assertEqual({row['name'] for row in body['results']}, expected)
+        self.assertEqual(self.client.get(LIST_PATH, {'org': 'Other'}).json()['count'], 0)
+
+    def test_org_filter_permissions_pagination_and_empty_scope(self):
+        org_rows = [configuration_row(f'Org tool {index:02d}') for index in range(25)]
+        org_level = configuration_row('Org-level tool', context_type='organization', context_key='org')
+        same_run = configuration_row('Same org other run', context_key=OTHER_RUN_KEY)
+        configuration_row('Other org run', context_key=OTHER_COURSE_KEY)
+        configuration_row('Other org-level tool', context_type='organization', context_key='other')
+        configuration_row('Site tool', context_type='site', context_key='')
+        converted_row(name='Unassigned tool')
+        self.stub_org_courses('Org', COURSE_KEY, OTHER_RUN_KEY)
+        self.stub_org_courses('Other', OTHER_COURSE_KEY)
+        self.accessible_keys[self.viewer.username] = [COURSE_KEY, OTHER_RUN_KEY]
+        self.login(self.viewer)
+
+        first = self.client.get(LIST_PATH, {'org': 'Org'})
+        self.assertEqual(first.status_code, 200, first.content)
+        self.assert_cache_no_store(first)
+        body = first.json()
+        self.assertEqual(body['count'], 27)
+        self.assertEqual(len(body['results']), 20)
+        self.assertEqual((body['num_pages'], body['current_page'], body['start']), (2, 1, 0))
+        self.assertIsNotNone(body['next'])
+        self.assertIsNone(body['previous'])
+        second = self.client.get(LIST_PATH, {'org': 'Org', 'page': 2}).json()
+        self.assertEqual(len(second['results']), 7)
+        self.assertIsNone(second['next'])
+        expected_ids = {str(row.passport_id) for row in [*org_rows, org_level, same_run]}
+        self.assertEqual(
+            {row['config_id'] for row in body['results'] + second['results']},
+            expected_ids,
+        )
+        self.assertEqual(
+            self.client.get(LIST_PATH, {'org': 'Other'}).json()['count'],
+            0,
+        )
+
+        self.login(self.staff)
+        other = self.client.get(LIST_PATH, {'org': 'Other'}).json()
+        self.assertEqual(
+            {row['name'] for row in other['results']},
+            {'Other org run', 'Other org-level tool'},
+        )
+
+        self.platform['get_course_keys_for_org'].reset_mock()
+        self.login(self.viewer)
+        self.accessible_keys[self.viewer.username] = []
+        no_scope = self.client.get(LIST_PATH, {'org': 'Org'})
+        self.assertEqual(no_scope.status_code, 200, no_scope.content)
+        self.assertEqual(no_scope.json()['count'], 0)
+        self.platform['get_course_keys_for_org'].assert_not_called()
+
+    def test_org_filter_uses_lazy_subquery_and_excludes_orphans(self):
+        configuration_row('Listed course')
+        configuration_row('Orphan course', context_key=OTHER_RUN_KEY)
+        configuration_row('Org app', context_type='organization', context_key='org')
+        configuration_row('Site app', context_type='site', context_key='')
+        converted_row(name='Overview marker', context_key=COURSE_KEY)
+        overview_keys = ReusableLtiConfiguration.objects.filter(
+            context_type=None, context_key__in=[COURSE_KEY, OTHER_RUN_KEY],
+        ).values_list('context_key', flat=True)
+        queryset = ReusableLtiConfiguration.objects.exclude(context_type=None)
+        with patch(
+            'lti_consumer.plugin.compat.get_course_keys_for_org', return_value=overview_keys,
+        ) as get_keys:
+            with self.assertNumQueries(1):
+                filtered = ReusableConfigurationFilterSet({'org': 'Org'}, queryset=queryset).qs
+                names = set(filtered.values_list('name', flat=True))
+            self.assertEqual(names, {'Listed course', 'Org app'})
+        get_keys.assert_called_once_with('Org')
 
 
 class DetailAndPatchJourneyTests(ReusableApiTestCase):
@@ -660,6 +916,8 @@ class DetailAndPatchJourneyTests(ReusableApiTestCase):
         body = response.json()
         self.assert_detail_shape(body)
         self.assertNotIn('one_time_credentials', body)
+        self.assertEqual(body['context'], {'type': 'site'})
+        self.platform['get_course_display_names'].assert_not_called()
         self.assertEqual(body['name'], 'After')
         self.assertEqual(body['description'], 'Updated description')
         self.assertEqual(body['launch_url'], 'https://tool.example/launch-2')
@@ -963,7 +1221,9 @@ class AuthorityAndErrorTests(ReusableApiTestCase):
         self.assertEqual(inactive_list.status_code, 403, inactive_list.content)
         self.assert_cache_no_store(inactive_list)
         for helper in ('user_is_global_staff', 'user_can_manage_course_configurations',
-                       'get_studio_accessible_course_keys', 'get_active_organizations'):
+                       'get_studio_accessible_course_keys', 'get_course_display_names',
+                       'get_course_keys_for_org', 'get_organization_display_names',
+                       'get_active_organizations'):
             self.assert_not_called(helper)
         self.assertEqual(ReusableLtiConfiguration.objects.count(), 1)
 

@@ -5,6 +5,7 @@ Semantic validation, authorization, transactions and persistence stay in
 ``lti_consumer.reusable`` and ``lti_consumer.reusable_context``.
 """
 import django_filters
+from django.db.models import Q
 from django.http import Http404
 from django.utils.functional import cached_property
 from django.utils.translation import gettext_lazy as _
@@ -19,6 +20,7 @@ from rest_framework.viewsets import GenericViewSet
 
 from lti_consumer.exceptions import ReusableConfigurationError
 from lti_consumer.models import ReusableLtiConfiguration
+from lti_consumer.plugin import compat
 from lti_consumer.plugin.reusable_serializers import (
     ReusableCreateInputSerializer,
     ReusableCreateResponseSerializer,
@@ -42,22 +44,45 @@ class ReusableConfigurationPagination(DefaultPagination):
 
 
 class ReusableConfigurationFilterSet(django_filters.FilterSet):
-    """List filters for the catalog; the Creation Context scope stays in the policy.
+    """List filters; the Creation Context scope stays in the policy.
 
     These filters only narrow rows. ``context_type`` validity and its precedence
-    ahead of ``course_key`` stay in the view, and ``version`` accepts any
+    ahead of the policy key checks stay in the view. ``version`` accepts any
     literal, so an unknown version is an empty page rather than a 400. ``search``
-    keeps its parameter name and matches the name case-insensitively; no value is
-    stripped, as the hand-written filters did not strip.
+    matches the name or description case-insensitively without stripping.
     """
 
     context_type = django_filters.CharFilter()
     version = django_filters.CharFilter(strip=False)
-    search = django_filters.CharFilter(field_name='name', lookup_expr='icontains', strip=False)
+    search = django_filters.CharFilter(method='filter_search', strip=False)
+    status = django_filters.TypedChoiceFilter(
+        field_name='is_active',
+        choices=(('active', 'active'), ('inactive', 'inactive')),
+        coerce=lambda value: value == 'active',
+    )
+    org = django_filters.CharFilter(
+        method='filter_org',
+        max_length=ReusableLtiConfiguration._meta.get_field('context_key').max_length,
+    )
 
     class Meta:
         model = ReusableLtiConfiguration
-        fields = ('context_type', 'version', 'search')
+        fields = ('context_type', 'version', 'search', 'status', 'org')
+
+    @staticmethod
+    def filter_search(queryset, _name, value):
+        """Match a case-insensitive substring in either the name or description."""
+        return queryset.filter(Q(name__icontains=value) | Q(description__icontains=value))
+
+    @staticmethod
+    def filter_org(queryset, _name, value):
+        """Narrow to exact org rows and course rows whose overview is in that org."""
+        if queryset.query.is_empty():
+            return queryset
+        return queryset.filter(
+            Q(context_type='organization', context_key__iexact=value) |
+            Q(context_type='course', context_key__in=compat.get_course_keys_for_org(value)),
+        )
 
 
 def _field_error(field, messages):
@@ -83,6 +108,16 @@ def _http_exception(error):
     return ValidationError(error.messages)
 
 
+class ReusableOrderingFilter(OrderingFilter):
+    """Append pk so explicit orderings break ties deterministically across pages."""
+
+    def get_ordering(self, request, queryset, view):
+        ordering = super().get_ordering(request, queryset, view)
+        if not ordering or 'pk' in ordering:
+            return ordering
+        return (*ordering, 'pk')
+
+
 class ReusableConfigurationViewSet(GenericViewSet):
     """Authenticated management adapter: list, create, retrieve and partial update.
 
@@ -92,7 +127,7 @@ class ReusableConfigurationViewSet(GenericViewSet):
 
     permission_classes = (IsAuthenticated,)
     pagination_class = ReusableConfigurationPagination
-    filter_backends = (DjangoFilterBackend, OrderingFilter)
+    filter_backends = (DjangoFilterBackend, ReusableOrderingFilter)
     filterset_class = ReusableConfigurationFilterSet
     ordering_fields = ('name', 'version', 'created_at', 'updated_at')
     ordering = ('name', 'pk')
@@ -133,9 +168,12 @@ class ReusableConfigurationViewSet(GenericViewSet):
         return response
 
     def get_queryset(self):
-        """Return the rows this actor may see; course_key is the single policy call."""
-        course_key = self.request.query_params.get('course_key') if self.action == 'list' else None
-        return self.policy.visible_configurations(course_key=course_key)
+        """Return the rows this actor may see; list scope filters stay one policy call."""
+        if self.action != 'list':
+            return self.policy.visible_configurations()
+        return self.policy.visible_configurations(
+            course_key=self.request.query_params.get('course_key'),
+        )
 
     def filter_queryset(self, queryset):
         """Apply the documented list filters and ordering to the list only."""
@@ -144,7 +182,7 @@ class ReusableConfigurationViewSet(GenericViewSet):
         return super().filter_queryset(queryset)
 
     def list(self, request):
-        """Paginate safe metadata for the configurations this actor can see."""
+        """Paginate filtered rows."""
         # Checked before the policy reads course_key, as the hand-written filter did:
         # a blank or unknown context_type must still be reported ahead of a bad key.
         context_type = request.query_params.get('context_type')
@@ -154,7 +192,15 @@ class ReusableConfigurationViewSet(GenericViewSet):
 
         configurations = self.filter_queryset(self.get_queryset())
         page = self.paginate_queryset(configurations)
-        serializer = self.get_serializer(page, many=True, context={'can_manage': self.policy.can_manage})
+        context_names = self.policy.context_display_names(page or [])
+        serializer = self.get_serializer(
+            page,
+            many=True,
+            context={
+                'can_manage': self.policy.can_manage,
+                'context_names': context_names,
+            },
+        )
         return self.get_paginated_response(serializer.data)
 
     def create(self, request):
@@ -165,7 +211,10 @@ class ReusableConfigurationViewSet(GenericViewSet):
         # The create succeeded, so the actor holds management authority for this context.
         response_serializer = ReusableCreateResponseSerializer(
             result.configuration,
-            context={'can_manage': True, 'one_time_credentials': result.one_time_credentials},
+            context={
+                'can_manage': True,
+                'one_time_credentials': result.one_time_credentials,
+            },
         )
         return Response(response_serializer.data, status=status.HTTP_201_CREATED)
 
@@ -173,7 +222,11 @@ class ReusableConfigurationViewSet(GenericViewSet):
         """Return safe detail metadata for one visible configuration."""
         configuration = self.get_object()
         serializer = self.get_serializer(
-            configuration, context={'can_manage': self.policy.can_manage(configuration)},
+            configuration,
+            context={
+                'can_manage': self.policy.can_manage(configuration),
+                'context_names': self.policy.context_display_names([configuration]),
+            },
         )
         return Response(serializer.data)
 
@@ -183,4 +236,5 @@ class ReusableConfigurationViewSet(GenericViewSet):
         serializer.is_valid(raise_exception=True)
         configuration = update_reusable_configuration(request.user, passport_id, serializer.validated_data)
         # The mutation module returns the row only after its manage check passed.
-        return Response(ReusableDetailSerializer(configuration, context={'can_manage': True}).data)
+        response_context = {'can_manage': True}
+        return Response(ReusableDetailSerializer(configuration, context=response_context).data)

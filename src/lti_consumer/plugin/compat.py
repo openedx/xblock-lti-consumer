@@ -535,6 +535,87 @@ def _get_studio_course_candidates(request):
     return get_courses_accessible_to_user(request)[0]
 
 
+def _course_display_name(course, course_key):
+    """Return the course's human display name with a stable, non-private fallback."""
+    for attribute in ('display_name', 'display_name_with_default'):
+        value = getattr(course, attribute, None)
+        if isinstance(value, str) and value and not value.isspace():
+            return value
+    return course_key
+
+
+def get_course_display_names(course_keys):
+    """Return display names for already authorized course keys in one batch.
+
+    Callers pass only keys from a permission-filtered catalog or visible rows, so
+    this one batch query never widens scope metadata beyond what the actor may see.
+    """
+    if not course_keys:
+        return {}
+    # pylint: disable=import-error,import-outside-toplevel
+    from openedx.core.djangoapps.content.course_overviews.models import CourseOverview
+
+    names = {}
+    for course in CourseOverview.get_all_courses(course_keys=course_keys):
+        course_key = str(course.id)
+        names[course_key] = _course_display_name(course, course_key)
+    return names
+
+
+def get_course_keys_for_org(org):
+    """Return a lazy flat queryset of overview course keys for one org.
+
+    CourseOverview.id is a CourseKeyField stored as text, matching the reusable
+    context_key column; clearing ordering keeps it suitable as an IN subquery.
+    """
+    # pylint: disable=import-error,import-outside-toplevel
+    from openedx.core.djangoapps.content.course_overviews.models import CourseOverview
+
+    return CourseOverview.get_all_courses(orgs=[org]).order_by().values_list('id', flat=True)
+
+
+def get_organization_display_names(organization_keys):
+    """Return untrimmed names for requested active organizations keyed by lowercase short name.
+
+    Uses the organizations model directly so display enrichment does not load the
+    full registry. Missing, blank or non-string names and ambiguous case-only
+    short-name matches are omitted.
+    """
+    keys = {
+        key.lower() for key in organization_keys
+        if isinstance(key, str) and key.strip()
+    }
+    if not keys:
+        return {}
+    # pylint: disable=import-error,import-outside-toplevel
+    from django.db.models.functions import Lower
+    from organizations.models import Organization
+
+    rows = (
+        Organization.objects.filter(active=True)
+        .annotate(normalized_short_name=Lower('short_name'))
+        .filter(normalized_short_name__in=keys)
+        .values_list('normalized_short_name', 'name')
+    )
+    names = {}
+    seen = set()
+    ambiguous = set()
+    for normalized_short_name, name in rows:
+        if not isinstance(normalized_short_name, str):
+            continue
+        normalized_key = normalized_short_name.lower()
+        if normalized_key in ambiguous:
+            continue
+        if normalized_key in seen:
+            names.pop(normalized_key, None)
+            ambiguous.add(normalized_key)
+            continue
+        seen.add(normalized_key)
+        if isinstance(name, str) and name and not name.isspace():
+            names[normalized_key] = name
+    return names
+
+
 def get_studio_accessible_course_keys(user):
     """Return distinct normal course keys whose reusable configurations ``user`` may list and read.
 

@@ -13,6 +13,7 @@ from types import ModuleType, SimpleNamespace
 from unittest.mock import Mock, call, patch
 
 from ccx_keys.locator import CCXLocator
+from django.db.models.functions import Lower
 from django.test import SimpleTestCase
 from opaque_keys.edx.locator import CourseLocator, LibraryLocator
 
@@ -25,6 +26,7 @@ ROLES_MODULE = 'common.djangoapps.student.roles'
 AUTHZ_DECORATORS_MODULE = 'openedx.core.djangoapps.authz.decorators'
 AUTHZ_PERMISSIONS_MODULE = 'openedx_authz.constants.permissions'
 EDIT_COURSE_CONTENT = 'courses.edit_course_content'
+COURSE_OVERVIEWS_MODULE = 'openedx.core.djangoapps.content.course_overviews.models'
 
 SOURCE_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(lti_consumer.__file__)))
 
@@ -270,6 +272,101 @@ class ManageCourseConfigurationsCompatTests(SimpleTestCase):
                     self.can_manage(platform)
                 platform.check.assert_not_called()
                 platform.instructor_role.assert_not_called()
+
+
+class CatalogMetadataAdapterTests(SimpleTestCase):
+    """Catalog metadata adapters batch course/org display names and lazy org keys."""
+
+    def test_course_display_names_batch_fallbacks_and_empty_inputs(self):
+        first = CourseLocator('Org', 'Course', 'Run')
+        second = CourseLocator('Org', 'Other', 'Run')
+        whitespace_display = CourseLocator('Org', 'WhitespaceDisplay', 'Run')
+        no_display = CourseLocator('Org', 'NoDisplay', 'Run')
+        keys = {str(first), str(second), str(whitespace_display), str(no_display)}
+        model = Mock(name='CourseOverview')
+        module = ModuleType(COURSE_OVERVIEWS_MODULE)
+        module.CourseOverview = model
+        with patch.dict('sys.modules', {COURSE_OVERVIEWS_MODULE: module}):
+            self.assertEqual(compat.get_course_display_names(set()), {})
+            self.assertEqual(compat.get_course_display_names([]), {})
+            model.get_all_courses.assert_not_called()
+            model.get_all_courses.return_value = [
+                SimpleNamespace(id=first, display_name='  Active course  '),
+                SimpleNamespace(id=second, display_name=None, display_name_with_default=' Fallback course '),
+                SimpleNamespace(
+                    id=whitespace_display, display_name='   ', display_name_with_default=' Platform default ',
+                ),
+                SimpleNamespace(id=no_display, display_name=None, display_name_with_default='   '),
+            ]
+            names = compat.get_course_display_names(keys)
+
+        model.get_all_courses.assert_called_once_with(course_keys=keys)
+        self.assertEqual(names, {
+            str(first): '  Active course  ',
+            str(second): ' Fallback course ',
+            str(whitespace_display): ' Platform default ',
+            str(no_display): str(no_display),
+        })
+
+    def test_organization_display_names_batches_active_and_skips_blank_or_ambiguous_rows(self):
+        self.assertEqual(compat.get_organization_display_names(set()), {})
+        self.assertEqual(compat.get_organization_display_names(['', '   ', None]), {})
+        model = Mock(name='Organization')
+        queryset = Mock(name='OrganizationQueryset')
+        model.objects.filter.return_value = queryset
+        queryset.annotate.return_value = queryset
+        queryset.filter.return_value = queryset
+        queryset.values_list.return_value = [
+            ('mixedcase', ' Untrimmed Name '),
+            ('upperkey', ' Upper Name '),
+            ('blank', '   '),
+            ('missing', None),
+            ('invalid', 42),
+            ('ambiguous', 'First'),
+            ('ambiguous', 'Second'),
+            ('latevalid', '   '),
+            ('latevalid', 'Second valid'),
+        ]
+        package = ModuleType('organizations')
+        package.__path__ = []
+        models_module = ModuleType('organizations.models')
+        models_module.Organization = model
+        with patch.dict('sys.modules', {'organizations': package, 'organizations.models': models_module}):
+            names = compat.get_organization_display_names({
+                'MixedCase', 'UpperKey', 'blank', 'missing', 'invalid',
+                'ambiguous', 'latevalid', ' ',
+            })
+
+        model.objects.filter.assert_called_once_with(active=True)
+        queryset.annotate.assert_called_once()
+        self.assertIsInstance(
+            queryset.annotate.call_args.kwargs['normalized_short_name'],
+            Lower,
+        )
+        queryset.filter.assert_called_once_with(normalized_short_name__in={
+            'mixedcase', 'upperkey', 'blank', 'missing', 'invalid', 'ambiguous', 'latevalid',
+        })
+        queryset.values_list.assert_called_once_with('normalized_short_name', 'name')
+        self.assertEqual(names, {
+            'mixedcase': ' Untrimmed Name ',
+            'upperkey': ' Upper Name ',
+        })
+
+    def test_org_course_keys_uses_platform_org_filter_with_lazy_flat_queryset(self):
+        model = Mock(name='CourseOverview')
+        lazy_keys = Mock(name='LazyCourseKeyQueryset')
+        model.get_all_courses.return_value.order_by.return_value.values_list.return_value = lazy_keys
+        module = ModuleType(COURSE_OVERVIEWS_MODULE)
+        module.CourseOverview = model
+        with patch.dict('sys.modules', {COURSE_OVERVIEWS_MODULE: module}):
+            keys = compat.get_course_keys_for_org('Org')
+
+        model.get_all_courses.assert_called_once_with(orgs=['Org'])
+        model.get_all_courses.return_value.order_by.assert_called_once_with()
+        model.get_all_courses.return_value.order_by.return_value.values_list.assert_called_once_with(
+            'id', flat=True,
+        )
+        self.assertIs(keys, lazy_keys)
 
 
 class GlobalStaffCompatTests(SimpleTestCase):
