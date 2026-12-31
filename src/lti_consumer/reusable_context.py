@@ -5,9 +5,9 @@ visibility and manage authority. Open edX facts are reached only through the
 adapter in plugin.compat; one policy instance serves one request or one
 mutation call and caches only its own lookups.
 
-One eligibility guard -- authenticated *and* active -- gates all four public
-entry points before any platform fact is read. An ineligible actor therefore
-reaches no Global Staff, organization-registry, course-permission or course-catalog
+One eligibility guard -- authenticated *and* active -- gates every public entry
+point before any platform fact is read. An ineligible actor therefore reaches
+no Global Staff, organization-registry, course-permission or course-catalog
 lookup, and receives no context-shape or course-key detail either: create and
 assign fail forbidden, list is empty and manage is refused.
 """
@@ -15,6 +15,7 @@ assign fail forbidden, list is empty and manage is refused.
 from dataclasses import dataclass
 
 from ccx_keys.locator import CCXLocator
+from django.conf import settings
 from django.db.models import Q
 from django.utils.translation import gettext_lazy as _
 from opaque_keys import InvalidKeyError
@@ -128,6 +129,44 @@ class CreationContextPolicy:
             Q(context_type='course', context_key__in=[str(key) for key in course_keys]) |
             Q(context_type='organization', context_key__in={key.org.lower() for key in course_keys})
         )
+
+    def context_display_names(self, configurations):
+        """Return display names for visible contexts, batching authorized metadata.
+
+        Only the given already-visible rows contribute scope keys; course and
+        organization metadata is fetched once per request and site naming comes
+        from a safe platform setting with an omitted fallback. An ineligible
+        actor gets no names before any platform read.
+        """
+        if not self._is_eligible():
+            return {}
+        course_keys = set()
+        organization_keys = set()
+        names = {}
+        site_name = getattr(settings, 'PLATFORM_NAME', '')
+        for row in configurations:
+            if row.context_type == 'course' and row.context_key:
+                course_keys.add(row.context_key)
+            elif row.context_type == 'organization' and row.context_key:
+                organization_keys.add(row.context_key)
+            elif row.context_type == 'site' and site_name:
+                names[('site', row.context_key or '')] = str(site_name)
+
+        if course_keys:
+            course_names = compat.get_course_display_names(course_keys)
+            for course_key in course_keys:
+                name = course_names.get(course_key)
+                if name:
+                    names[('course', course_key)] = name
+        if organization_keys:
+            organization_names = compat.get_organization_display_names(
+                {organization_key.lower() for organization_key in organization_keys},
+            )
+            for organization_key in organization_keys:
+                name = organization_names.get(organization_key.lower())
+                if name:
+                    names[('organization', organization_key)] = name
+        return names
 
     def can_manage(self, configuration):
         """Return whether this actor may manage one configuration.

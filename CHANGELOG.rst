@@ -15,6 +15,8 @@ Please See the `releases tab <https://github.com/openedx/xblock-lti-consumer/rel
 
 Unreleased
 ----------
+* Add organization and status filters, stable pagination and context names
+  to the CMS reusable LTI catalog.
 * Check the ``courses.edit_course_content`` AuthZ permission to create, list, read and
   update the reusable LTI configurations of a course that has
   ``authz.enable_course_authoring`` on. Roles that exist only in AuthZ, such as
