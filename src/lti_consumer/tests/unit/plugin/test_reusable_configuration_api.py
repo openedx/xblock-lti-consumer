@@ -2,7 +2,7 @@
 
 Each journey drives the real APIClient, URLconf, serializers, mutation module,
 Creation Context policy, ORM and database. Only edx-platform owned boundaries
-are patched: Global Staff, course admin, Studio course access and the
+are patched: Global Staff, course management, Studio course access and the
 organization registry. Semantic rules stay in the service suite and strict wire
 allowlists stay in the serializer suite; these journeys keep the HTTP status,
 disclosure, ordering, pagination, CSRF, method and rollback contract.
@@ -41,7 +41,7 @@ TOOL_PUBLIC_KEY = '-----BEGIN PUBLIC KEY----- tool key material'
 COMPAT_HELPERS = (
     'get_active_organizations',
     'user_is_global_staff',
-    'user_is_course_admin',
+    'user_can_manage_course_configurations',
     'get_studio_accessible_course_keys',
 )
 
@@ -142,7 +142,7 @@ def converted_row(**overrides):
 class PlatformBoundaryMixin:
     """Patch only the platform adapters; the real policy, service and ORM run.
 
-    Global Staff, course admin, Studio course access and the organization
+    Global Staff, course management, Studio course access and the organization
     registry are stubbed as platform facts. The real policy still performs
     eligibility, shaping, normalization, visibility and manage authority.
     """
@@ -167,12 +167,12 @@ class PlatformBoundaryMixin:
         self.platform['user_is_global_staff'].side_effect = (
             lambda user: bool(getattr(user, 'is_staff', False))
         )
-        self.platform['user_is_course_admin'].side_effect = self._is_course_admin
+        self.platform['user_can_manage_course_configurations'].side_effect = self._can_manage_course
         self.platform['get_studio_accessible_course_keys'].side_effect = self._accessible_course_keys
         self.platform['get_active_organizations'].return_value = [{'short_name': 'SomeOrg'}]
         self.client = APIClient()
 
-    def _is_course_admin(self, user, course_key):
+    def _can_manage_course(self, user, course_key):
         """Return whether this actor is a course manager of the journey course."""
         return getattr(user, 'username', None) in self.course_managers and str(course_key) == COURSE_KEY
 
@@ -350,7 +350,7 @@ class CreateJourneyTests(ReusableApiTestCase):
         self.assertEqual(forbidden.status_code, 403, forbidden.content)
         # The framework detail replaces the empty body; the module's rule text stays off the wire.
         self.assertEqual(set(forbidden.json()), {'detail'})
-        self.assertNotIn('course administrator', forbidden.content.decode())
+        self.assertNotIn('manage configurations', forbidden.content.decode())
         self.assert_cache_no_store(forbidden)
 
         self.login(self.staff)
@@ -962,7 +962,7 @@ class AuthorityAndErrorTests(ReusableApiTestCase):
         inactive_list = self.client.get(LIST_PATH)
         self.assertEqual(inactive_list.status_code, 403, inactive_list.content)
         self.assert_cache_no_store(inactive_list)
-        for helper in ('user_is_global_staff', 'user_is_course_admin',
+        for helper in ('user_is_global_staff', 'user_can_manage_course_configurations',
                        'get_studio_accessible_course_keys', 'get_active_organizations'):
             self.assert_not_called(helper)
         self.assertEqual(ReusableLtiConfiguration.objects.count(), 1)

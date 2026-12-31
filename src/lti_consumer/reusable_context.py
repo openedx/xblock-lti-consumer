@@ -7,7 +7,7 @@ mutation call and caches only its own lookups.
 
 One eligibility guard -- authenticated *and* active -- gates all four public
 entry points before any platform fact is read. An ineligible actor therefore
-reaches no Global Staff, organization-registry, course-admin or course-catalog
+reaches no Global Staff, organization-registry, course-permission or course-catalog
 lookup, and receives no context-shape or course-key detail either: create and
 assign fail forbidden, list is empty and manage is refused.
 """
@@ -51,7 +51,7 @@ class CreationContextPolicy:
 
     def __init__(self, actor):
         self._actor = actor
-        self._course_admin_cache = {}
+        self._managed_course_cache = {}
         self._accessible_course_keys_cache = None
         self._organization_keys_cache = None
 
@@ -156,7 +156,7 @@ class CreationContextPolicy:
             return False
         if is_global_staff:
             return True
-        return self._user_is_course_admin(course_key)
+        return self._user_can_manage_course(course_key)
 
     # Context shape, normalization and authority
 
@@ -224,8 +224,8 @@ class CreationContextPolicy:
         # CCX courses are outside Studio's catalog, so deny them before any role lookup.
         if isinstance(course_key, CCXLocator):
             _forbidden(_('Only Global Staff may use a CCX course context.'))
-        if not self._user_is_course_admin(course_key):
-            _forbidden(_('Only a course administrator may use this course context.'))
+        if not self._user_can_manage_course(course_key):
+            _forbidden(_('You do not have permission to manage configurations for this course.'))
 
     def _resolve_organization(self, organization_key):
         """Raise invalid unless the key names one unambiguous active organization."""
@@ -262,7 +262,7 @@ class CreationContextPolicy:
         return self._is_eligible() and bool(compat.user_is_global_staff(self._actor))
 
     def _accessible_course_keys(self):
-        """Return normalized Studio-accessible course keys, skipping malformed ones."""
+        """Return normalized keys of courses whose configurations the actor may read, skipping malformed ones."""
         if self._accessible_course_keys_cache is None:
             keys = []
             for key in compat.get_studio_accessible_course_keys(self._actor):
@@ -273,8 +273,10 @@ class CreationContextPolicy:
             self._accessible_course_keys_cache = keys
         return self._accessible_course_keys_cache
 
-    def _user_is_course_admin(self, course_key):
-        """Return the cached platform course-admin role check for one course."""
-        if course_key not in self._course_admin_cache:
-            self._course_admin_cache[course_key] = compat.user_is_course_admin(self._actor, course_key)
-        return self._course_admin_cache[course_key]
+    def _user_can_manage_course(self, course_key):
+        """Return the cached platform check for managing one course's configurations."""
+        if course_key not in self._managed_course_cache:
+            self._managed_course_cache[course_key] = compat.user_can_manage_course_configurations(
+                self._actor, course_key,
+            )
+        return self._managed_course_cache[course_key]

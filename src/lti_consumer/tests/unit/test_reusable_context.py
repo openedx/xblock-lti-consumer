@@ -25,11 +25,11 @@ OTHER_KEY = 'course-v1:Other+Course+Run'
 CCX_KEY = 'ccx-v1:Org+Course+Run+ccx@1'
 REGISTRY_PATCH = 'lti_consumer.plugin.compat.get_active_organizations'
 COURSE_ACCESS_PATCH = 'lti_consumer.plugin.compat.get_studio_accessible_course_keys'
-COURSE_ADMIN_PATCH = 'lti_consumer.plugin.compat.user_is_course_admin'
+COURSE_MANAGE_PATCH = 'lti_consumer.plugin.compat.user_can_manage_course_configurations'
 GLOBAL_STAFF_PATCH = 'lti_consumer.plugin.compat.user_is_global_staff'
 
 #: Every platform fact the policy may read; an ineligible actor must reach none of them.
-PLATFORM_PATCHES = (GLOBAL_STAFF_PATCH, REGISTRY_PATCH, COURSE_ADMIN_PATCH, COURSE_ACCESS_PATCH)
+PLATFORM_PATCHES = (GLOBAL_STAFF_PATCH, REGISTRY_PATCH, COURSE_MANAGE_PATCH, COURSE_ACCESS_PATCH)
 INELIGIBLE_MESSAGE = 'must not be read for an ineligible actor'
 
 
@@ -176,12 +176,12 @@ class CreationContextShapeTests(GlobalStaffPatchMixin, SimpleTestCase):
 
         # Shape is settled before authority: an ordinary actor is refused for shape alone.
         policy = CreationContextPolicy(actor())
-        with patch(REGISTRY_PATCH) as registry, patch(COURSE_ADMIN_PATCH) as course_admin:
+        with patch(REGISTRY_PATCH) as registry, patch(COURSE_MANAGE_PATCH) as can_manage_course:
             with self.assertRaises(ReusableConfigurationError) as caught:
                 policy.authorize_creation({'type': 'organization', 'key': '   '})
         self.assertEqual(caught.exception.category, 'invalid')
         registry.assert_not_called()
-        course_admin.assert_not_called()
+        can_manage_course.assert_not_called()
 
     def test_valid_contexts_are_canonicalized(self):
         self.assertEqual(
@@ -217,7 +217,7 @@ class CreationContextAuthorityTests(GlobalStaffPatchMixin, SimpleTestCase):
                 registry.assert_not_called()
 
         policy = CreationContextPolicy(actor(is_authenticated=False))
-        with patch(COURSE_ADMIN_PATCH) as course_admin, patch(REGISTRY_PATCH) as registry:
+        with patch(COURSE_MANAGE_PATCH) as can_manage_course, patch(REGISTRY_PATCH) as registry:
             for raw_context in (
                 {'type': 'course', 'key': COURSE_KEY},
                 {'type': 'organization', 'key': 'org'},
@@ -227,28 +227,28 @@ class CreationContextAuthorityTests(GlobalStaffPatchMixin, SimpleTestCase):
                     with self.assertRaises(ReusableConfigurationError) as caught:
                         policy.authorize_creation(raw_context)
                     self.assertEqual(caught.exception.category, 'forbidden')
-        course_admin.assert_not_called()
+        can_manage_course.assert_not_called()
         registry.assert_not_called()
 
-    def test_course_create_requires_course_admin_unless_global_staff(self):
+    def test_course_create_requires_course_permission_unless_global_staff(self):
         user = actor()
-        with patch(COURSE_ADMIN_PATCH, return_value=False) as course_admin, patch(REGISTRY_PATCH) as registry:
+        with patch(COURSE_MANAGE_PATCH, return_value=False) as can_manage_course, patch(REGISTRY_PATCH) as registry:
             with self.assertRaises(ReusableConfigurationError) as caught:
                 CreationContextPolicy(user).authorize_creation({'type': 'course', 'key': COURSE_KEY})
         self.assertEqual(caught.exception.category, 'forbidden')
-        # The role is asked about the canonical key, never the raw member.
-        course_admin.assert_called_once_with(user, CourseKey.from_string(COURSE_KEY))
+        # The permission is asked about the canonical key, never the raw member.
+        can_manage_course.assert_called_once_with(user, CourseKey.from_string(COURSE_KEY))
         registry.assert_not_called()
 
-        with patch(COURSE_ADMIN_PATCH) as course_admin:
+        with patch(COURSE_MANAGE_PATCH) as can_manage_course:
             with self.assertRaises(ReusableConfigurationError) as caught:
                 CreationContextPolicy(actor()).authorize_creation({'type': 'course', 'key': CCX_KEY})
         self.assertEqual(caught.exception.category, 'forbidden')
-        course_admin.assert_not_called()
+        can_manage_course.assert_not_called()
 
         for label, staff_user in global_staff_actors():
             with self.subTest(actor=label):
-                with patch(COURSE_ADMIN_PATCH) as course_admin:
+                with patch(COURSE_MANAGE_PATCH) as can_manage_course:
                     policy = CreationContextPolicy(staff_user)
                     self.assertEqual(
                         policy.authorize_creation({'type': 'course', 'key': COURSE_KEY}),
@@ -258,7 +258,7 @@ class CreationContextAuthorityTests(GlobalStaffPatchMixin, SimpleTestCase):
                         policy.authorize_creation({'type': 'course', 'key': CCX_KEY}),
                         CreationContext(type='course', key=CCX_KEY),
                     )
-                course_admin.assert_not_called()
+                can_manage_course.assert_not_called()
 
     def test_organization_create_requires_global_staff_and_a_unique_active_entry(self):
         for label, user in global_staff_actors():
@@ -289,33 +289,33 @@ class CreationContextManageTests(GlobalStaffPatchMixin, SimpleTestCase):
     def configuration(context_type='course', context_key=COURSE_KEY):
         return SimpleNamespace(context_type=context_type, context_key=context_key)
 
-    def test_course_manage_requires_course_admin_unless_global_staff(self):
+    def test_course_manage_requires_course_permission_unless_global_staff(self):
         user = actor()
         with patch(
-            COURSE_ADMIN_PATCH, side_effect=lambda user_, key: key == CourseKey.from_string(COURSE_KEY),
-        ) as course_admin:
+            COURSE_MANAGE_PATCH, side_effect=lambda user_, key: key == CourseKey.from_string(COURSE_KEY),
+        ) as can_manage_course:
             policy = CreationContextPolicy(user)
             self.assertTrue(policy.can_manage(self.configuration(context_key=COURSE_KEY)))
             self.assertFalse(policy.can_manage(self.configuration(context_key=OTHER_KEY)))
-        self.assertTrue(course_admin.called)
+        self.assertTrue(can_manage_course.called)
 
-        with patch(COURSE_ADMIN_PATCH) as course_admin:
+        with patch(COURSE_MANAGE_PATCH) as can_manage_course:
             policy = CreationContextPolicy(actor())
             self.assertFalse(policy.can_manage(self.configuration(context_key='')))
             self.assertFalse(policy.can_manage(self.configuration(context_key='not-a-course')))
             self.assertFalse(policy.can_manage(self.configuration(context_key=CCX_KEY)))
-        course_admin.assert_not_called()
+        can_manage_course.assert_not_called()
 
         for label, staff_user in global_staff_actors():
             with self.subTest(actor=label):
-                with patch(COURSE_ADMIN_PATCH) as course_admin:
+                with patch(COURSE_MANAGE_PATCH) as can_manage_course:
                     policy = CreationContextPolicy(staff_user)
                     self.assertTrue(policy.can_manage(self.configuration(context_key=COURSE_KEY)))
                     self.assertTrue(policy.can_manage(self.configuration(context_key=CCX_KEY)))
-                course_admin.assert_not_called()
+                can_manage_course.assert_not_called()
 
     def test_non_course_manage_is_global_staff_only_and_keeps_the_stored_context(self):
-        with patch(REGISTRY_PATCH) as registry, patch(COURSE_ADMIN_PATCH) as course_admin:
+        with patch(REGISTRY_PATCH) as registry, patch(COURSE_MANAGE_PATCH) as can_manage_course:
             for label, staff_user in global_staff_actors():
                 policy = CreationContextPolicy(staff_user)
                 with self.subTest(actor=label):
@@ -330,7 +330,7 @@ class CreationContextManageTests(GlobalStaffPatchMixin, SimpleTestCase):
             self.assertFalse(user_policy.can_manage(self.configuration(None, None)))
         registry.assert_not_called()
         # No role lookup exists for organization, site, unknown-type or unassigned rows.
-        course_admin.assert_not_called()
+        can_manage_course.assert_not_called()
 
         # A persisted organization is taken as stored: no registry, even after inactivation.
         policy = CreationContextPolicy(actor(is_staff=True))
@@ -339,11 +339,11 @@ class CreationContextManageTests(GlobalStaffPatchMixin, SimpleTestCase):
 
     def test_assignment_requires_global_staff_and_normalizes_the_context(self):
         """Only Global Staff may assign, and the assigned context is canonical."""
-        with patch(COURSE_ADMIN_PATCH) as course_admin:
+        with patch(COURSE_MANAGE_PATCH) as can_manage_course:
             with self.assertRaises(ReusableConfigurationError) as caught:
                 CreationContextPolicy(actor()).authorize_assignment({'type': 'course', 'key': COURSE_KEY})
         self.assertEqual(caught.exception.category, 'forbidden')
-        course_admin.assert_not_called()
+        can_manage_course.assert_not_called()
 
         for label, user in global_staff_actors():
             with self.subTest(actor=label):
@@ -364,7 +364,7 @@ class CreationContextPolicyCacheTests(GlobalStaffPatchMixin, TestCase):
 
     def test_platform_lookups_are_cached_per_policy_instance(self):
         user = actor()
-        with patch(COURSE_ADMIN_PATCH, return_value=True) as course_admin:
+        with patch(COURSE_MANAGE_PATCH, return_value=True) as can_manage_course:
             policy = CreationContextPolicy(user)
             course = SimpleNamespace(context_type='course', context_key=COURSE_KEY)
             self.assertTrue(policy.can_manage(course))
@@ -372,9 +372,9 @@ class CreationContextPolicyCacheTests(GlobalStaffPatchMixin, TestCase):
             self.assertTrue(policy.can_manage(
                 SimpleNamespace(context_type='course', context_key=f'{COURSE_KEY}+branch@draft'),
             ))
-            course_admin.assert_called_once_with(user, CourseKey.from_string(COURSE_KEY))
+            can_manage_course.assert_called_once_with(user, CourseKey.from_string(COURSE_KEY))
             CreationContextPolicy(user).can_manage(course)
-            self.assertEqual(course_admin.call_count, 2)
+            self.assertEqual(can_manage_course.call_count, 2)
 
         with patch(COURSE_ACCESS_PATCH, return_value=[CourseKey.from_string(COURSE_KEY)]) as course_access:
             policy = CreationContextPolicy(actor())
