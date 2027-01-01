@@ -4,6 +4,7 @@ Tests for LTI Names and Role Provisioning Service views.
 from unittest.mock import Mock, patch
 
 from Cryptodome.PublicKey import RSA
+from django.test import override_settings
 from rest_framework.reverse import reverse
 from rest_framework.test import APITransactionTestCase
 
@@ -18,6 +19,11 @@ from lti_consumer.lti_xblock import LtiConsumerXBlock
 from lti_consumer.models import LtiConfiguration
 from lti_consumer.plugin.views import LtiNrpsContextMembershipViewSet
 from lti_consumer.tests.test_utils import TestBaseWithPatch, make_xblock
+from lti_consumer.tests.unit.test_compat_course_members import (
+    lms_get_course_members,
+    lms_modules,
+    members_with_missing_profiles,
+)
 
 
 def generate_mock_members(num, role='student'):
@@ -303,6 +309,39 @@ class LtiNrpsContextMembershipViewsetTestCase(LtiNrpsTestCase):
         self.assertIn('status', member_fields)
         self.assertIn('email', member_fields)
         self.assertIn('name', member_fields)
+
+    @override_settings(COURSE_MEMBER_API_ENROLLMENT_LIMIT=10)
+    @patch('lti_consumer.plugin.views.get_lti_pii_sharing_state_for_course', Mock(return_value=True))
+    def test_get_with_members_missing_user_profile(self):
+        """
+        Members without a user profile are listed with an empty name instead of failing the request.
+        """
+        enrollments, access_roles = members_with_missing_profiles()
+        modules, _mocks = lms_modules(
+            lms_get_course_members(enrollments, access_roles), enrollments, access_roles,
+        )
+
+        self._set_lti_token('https://purl.imsglobal.org/spec/lti-nrps/scope/contextmembership.readonly')
+        with patch.dict('sys.modules', modules):
+            response = self.client.get(self.context_membership_endpoint)
+
+        self.assertEqual(response.status_code, 200)
+        members = response.data['members']
+        self.assertEqual(len(members), 4)
+        self.assertEqual([member['name'] for member in members], ['Alice', '', '', 'Dave'])
+        self.assertEqual(
+            [set(member['roles']) for member in members],
+            [
+                # student + staff
+                set(LTI_1P3_CONTEXT_ROLE_LEARNER) | set(LTI_1P3_CONTEXT_ROLE_INSTRUCTOR),
+                # student
+                set(LTI_1P3_CONTEXT_ROLE_LEARNER),
+                # instructor
+                set(LTI_1P3_CONTEXT_ROLE_ADMINISTRATOR),
+                # staff + instructor
+                set(LTI_1P3_CONTEXT_ROLE_INSTRUCTOR) | set(LTI_1P3_CONTEXT_ROLE_ADMINISTRATOR),
+            ],
+        )
 
     @patch('lti_consumer.plugin.views.get_lti_pii_sharing_state_for_course', return_value=False)
     @patch(
